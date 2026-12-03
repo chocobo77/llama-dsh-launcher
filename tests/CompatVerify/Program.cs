@@ -13,6 +13,18 @@ internal static class Program
         private const string OldPkg = "@deepseek-ai/dsh-tool-executor-ptc";
         private const string NewPkg = "@deepseek-ai/dsh-tool-registry-ptc";
 
+        private static int CountOf(string haystack, string needle)
+        {
+                int n = 0;
+                int at = 0;
+                while ((at = haystack.IndexOf(needle, at, StringComparison.Ordinal)) >= 0)
+                {
+                        n++;
+                        at += needle.Length;
+                }
+                return n;
+        }
+
         private static DshCompatReport Audit(string dshDir, string profile, string pluginDir, string name)
         {
                 DshCompatReport r = new DshCompatReport { DshDir = dshDir, ProfileDir = profile };
@@ -68,6 +80,39 @@ internal static class Program
                                 Console.WriteLine("    deadPeer: " + f.PluginName + " → " + f.PeerName);
                         }
                         return 0;
+                }
+                // --rename-file <文件路径> [旧token] [新token]：用真实文件验证改名实现的守恒性
+                // （12-03 purge core.js 写坏事故的夹具）。跑两遍改名 + 五条守恒断言，违规以 2 退出。
+                if (rest.Contains("--rename-file"))
+                {
+                        string rf = pos.Length > 0 ? pos[0] : "";
+                        if (string.IsNullOrWhiteSpace(rf) || !File.Exists(rf))
+                        {
+                                Console.WriteLine("用法: CompatVerify --rename-file <文件路径> [旧token] [新token]");
+                                return 1;
+                        }
+                        string oldT = pos.Length > 1 ? pos[1] : OldPkg.Substring(OldPkg.LastIndexOf('/') + 1);
+                        string newT = pos.Length > 2 ? pos[2] : NewPkg.Substring(NewPkg.LastIndexOf('/') + 1);
+                        string src = File.ReadAllText(rf, Encoding.UTF8);
+                        Console.WriteLine("输入: " + rf + " " + src.Length + " B, 行数 " + src.Split('\n').Length
+                                + ", CRLF " + CountOf(src, "\r\n"));
+                        string once = DshPluginRename.Rename(src, rf, oldT, newT, out int hits);
+                        string twice = DshPluginRename.Rename(once, rf, oldT, newT, out int hits2);
+                        bool linesOk = once.Split('\n').Length == src.Split('\n').Length;
+                        bool crlfOk = CountOf(once, "\r\n") == CountOf(src, "\r\n");
+                        bool residueOk = DshPluginRename.VerifyReplacement(src, once, oldT, newT);
+                        bool idemOk = hits2 == 0 && ReferenceEquals(twice, once);
+                        Console.WriteLine("命中 " + hits + " / 行数守恒 " + (linesOk ? "✓" : "✗")
+                                + " / CRLF 守恒 " + (crlfOk ? "✓" : "✗")
+                                + " / 只差 token " + (residueOk ? "✓" : "✗")
+                                + " / 二次幂等 " + (idemOk ? "✓" : "✗"));
+                        Console.WriteLine("输出 " + once.Length + " B（Δ=" + (once.Length - src.Length)
+                                + "，命中×(新-旧)长应为 " + (hits * (newT.Length - oldT.Length)) + "）");
+                        string tmpOut = rf + ".renamed-verify.tmp";
+                        File.WriteAllText(tmpOut, once, new UTF8Encoding(false));
+                        Console.WriteLine("产物已写 " + tmpOut);
+                        return linesOk && crlfOk && residueOk && idemOk && hits > 0
+                                && once.Length - src.Length == hits * (newT.Length - oldT.Length) ? 0 : 2;
                 }
                 string dshDir = pos.Length > 0 ? pos[0]
                         : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), @"..\.dsh");

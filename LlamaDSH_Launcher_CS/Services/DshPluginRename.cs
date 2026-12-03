@@ -139,14 +139,65 @@ public static class DshPluginRename
                         {
                                 continue; // 已重放过 / 只是文档文字：保证幂等且不惊改上游注释
                         }
-                        int n = ReplaceInLine(sb, parts[i], oldToken, newToken);
-                        if (n > 0)
+                        if (!parts[i].Contains(oldToken, StringComparison.Ordinal))
                         {
-                                parts[i] = sb.ToString();
-                                sb.Clear();
-                                count += n;
+                                continue; // 本行无命中：原样留在 parts 里。绝不能让 ReplaceInLine 把它写进共享的 sb
+                                          // ——12-02/12-03 purge core.js 写坏事故正是这条路径：无命中的行被追加进 sb
+                                          // 后没人消费也没清空，下一个命中行把“文件前段副本+自己”整行写出。
                         }
+                        int n = ReplaceInLine(sb, parts[i], oldToken, newToken);
+                        parts[i] = sb.ToString();
+                        sb.Clear();
+                        count += n;
                 }
                 return count == 0 ? text : string.Join("\n", parts);
+        }
+
+        /// <summary>写盘前的守恒校验：输出与输入只允许差在 oldToken → newToken 的替换上。
+        /// 判据：①按 '\n' 拆分行数相同；②逐字符对齐走查——字符相同则前进，分歧处必须是
+        /// 「a 剩余以 oldToken 开头、b 剩余以 newToken 开头」的替换点。
+        /// 对改名规则刻意跳过的出现（路径式/名字边界）天然放行：那些两侧逐字符相同。
+        /// 旧版「双侧抹 token 比残量」的判据在“同一文件既有真命中又有被跳过的路径式引用”时会误拒
+        /// （输入侧把跳过的旧名也抹掉了）。有这道闸，最坏情况是拒绝写盘，而不是把插件静默写死。</summary>
+        public static bool VerifyReplacement(string original, string replacement, string oldToken, string newToken)
+        {
+                if (original == null || replacement == null
+                        || string.IsNullOrEmpty(oldToken) || string.IsNullOrEmpty(newToken))
+                {
+                        return false;
+                }
+                if (original.Split('\n').Length != replacement.Split('\n').Length)
+                {
+                        return false;
+                }
+                int i = 0;
+                int j = 0;
+                while (i < original.Length)
+                {
+                        if (j >= replacement.Length)
+                        {
+                                return false;
+                        }
+                        // 先查替换点再逐字符比：两个 token 有公共前缀（tool-）时，等到字符分歧
+                        // 才判就晚了一步（指针已越过 token 开头，「a 剩余以 oldToken 开头」不再成立）。
+                        // 被跳过的出现不受影响：b 在那里是 oldToken 而非 newToken，替换点判不过，落到逐字符匹配。
+                        if (original.Length - i >= oldToken.Length
+                                && replacement.Length - j >= newToken.Length
+                                && string.CompareOrdinal(original, i, oldToken, 0, oldToken.Length) == 0
+                                && string.CompareOrdinal(replacement, j, newToken, 0, newToken.Length) == 0)
+                        {
+                                i += oldToken.Length;
+                                j += newToken.Length;
+                                continue;
+                        }
+                        if (original[i] == replacement[j])
+                        {
+                                i++;
+                                j++;
+                                continue;
+                        }
+                        return false;
+                }
+                return j == replacement.Length;
         }
 }

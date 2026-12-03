@@ -6067,15 +6067,27 @@ process.stdout.write(JSON.stringify(out));
                                 }
                                 string text = File.ReadAllText(path, Encoding.UTF8);
                                 string original = text;
+                                int fileChanged = 0;
                                 foreach (DshPresetRenameFix fix in group)
                                 {
+                                        string before = text;
                                         text = DshPluginRename.Rename(text, path, fix.OldToken, fix.NewToken, out int n);
-                                        changed += n;
+                                        // 写前守恒校验：输出与输入只允许差在 token 替换上（12-03 purge core.js 被
+                                        // 写成 305KB 垂直垃圾的事故——有这道闸时最坏是拒绝写盘，不是插件静默写死）
+                                        if (!DshPluginRename.VerifyReplacement(before, text, fix.OldToken, fix.NewToken))
+                                        {
+                                                text = original;
+                                                failed++;
+                                                log?.Invoke("[兼容修复] 改名重放守恒校验失败（输出差异超出 token 替换），该文件不写盘: " + path);
+                                                break;
+                                        }
+                                        fileChanged += n;
                                 }
                                 if (string.Equals(text, original, StringComparison.Ordinal))
                                 {
-                                        continue; // 已被上游或上次重放改好
+                                        continue; // 已被上游或上次重放改好（含校验失败回退的文件）
                                 }
+                                changed += fileChanged; // 只有真写盘才计入总处数，汇总口径不虚报
                                 string backup = path + ".bak-compat-" + DateTime.Now.ToString("yyyyMMdd-HHmmssfff");
                                 File.Copy(path, backup, true);
                                 WriteFileAtomic(path, text);
