@@ -59,6 +59,7 @@ internal static class Program
         TestForkFamilyNames();
         TestProcLiveness();
         TestDshPluginRename();
+        TestLiveTakeover();
 
         Console.WriteLine();
         Console.WriteLine($"总计: {_passed + _failed}  通过: {_passed}  失败: {_failed}");
@@ -722,6 +723,85 @@ internal static class Program
         string atStart = Old + " 出现在行首\n";
         string r13 = DshPluginRename.Rename(atStart, "a.yml", Old, New, out int n13);
         Check("行首的旧名改(左边界=行首也合法)", n13 == 1 && r13.StartsWith(New + " 出现在行首"), "n=" + n13);
+
+        // 12-02/12-03 purge core.js 写坏事故回归：两行命中之间夹无命中的行时，旧实现把无命中行
+        // 攒进共享 StringBuilder 且从不清空，下一个命中行把「文件前段副本 + 自己」整行写出
+        // （305,903 B / 第 3145 行 112,155 字符垃圾 / 行数不变），插件直接 SyntaxError。
+        string spaced = "line1 nohit\r\nline2 " + Old + " hit\r\nline3 nohit\r\nline4 " + Old + " hit\r\nline5 nohit\r\n";
+        string r14 = DshPluginRename.Rename(spaced, "core.js", Old, New, out int n14);
+        string[] a14 = spaced.Split('\n');
+        string[] b14 = r14.Split('\n');
+        Check("命中间夹无命中行: 行数守恒", b14.Length == a14.Length, a14.Length + "->" + b14.Length);
+        Check("命中间夹无命中行: 命中数正确", n14 == 2, "n=" + n14);
+        Check("命中间夹无命中行: 无命中行逐字节原样",
+            b14[0] == a14[0] && b14[2] == a14[2] && b14[4] == a14[4] && r14.EndsWith("\r\n", StringComparison.Ordinal),
+            r14.Replace("\r", "<CR>").Replace("\n", "<LF>"));
+        Check("命中间夹无命中行: 命中行只差 token",
+            b14[1] == "line2 " + New + " hit\r" && b14[3] == "line4 " + New + " hit\r",
+            r14.Replace("\r", "<CR>").Replace("\n", "<LF>"));
+        Check("命中间夹无命中行: 重放幂等(0 命中返回原串实例)",
+            ReferenceEquals(DshPluginRename.Rename(r14, "core.js", Old, New, out int n15), r14) && n15 == 0, "n=" + n15);
+
+        // 写前守恒校验（修复路径的最后一道闸）：输出只允许差在 token 替换上
+        Check("守恒校验: 正常替换放行", DshPluginRename.VerifyReplacement(spaced, r14, Old, New));
+        string corrupt = "line1 nohit\r\nline2 " + New + " hit\r\nline3 nohit\r\n"
+            + "line1 nohit\rline4 " + New + " hit\r\nline5 nohit\r\n"; // 旧 bug 形态: 前段副本塞进命中行, 行内裸 CR
+        Check("守恒校验: 前段副本式写坏被拒", !DshPluginRename.VerifyReplacement(spaced, corrupt, Old, New));
+        Check("守恒校验: 行数变化被拒",
+            !DshPluginRename.VerifyReplacement(spaced, spaced + "extra\r\n", Old, New));
+        Check("守恒校验: 空入参被拒", !DshPluginRename.VerifyReplacement(null, r14, Old, New)
+            && !DshPluginRename.VerifyReplacement(spaced, r14, "", New));
+        Check("守恒校验: 被跳过的路径式出现两侧对称放行",
+            DshPluginRename.VerifyReplacement(
+                "require('@deepseek-ai/dsh-" + Old + "/lib')\r\nrow==" + Old + "\r\n",
+                "require('@deepseek-ai/dsh-" + Old + "/lib')\r\nrow==" + New + "\r\n", Old, New));
+    }
+
+    /// <summary>
+    /// 活体接管决策表（12-03：DSH 内自主重启 → 面板丢失进程控制）。决策口径的核心是
+    /// 「身份没核实不接 + 停止抑制窗口不接 + 同一 pid 不动」——停止按钮连着 KillProcessTree，
+    /// 决策错就是误杀。
+    /// </summary>
+    private static void TestLiveTakeover()
+    {
+        Console.WriteLine("[LiveTakeover] 活体接管决策");
+        // DSH: 跟踪对象活着, 端口属主换人
+        Check("DSH重接: 换人+已核实 → 接",
+            LiveTakeover.DshShouldRetake(trackerAlive: true, trackedPid: 100, portOwnerPid: 200, portOwnerVerified: true, suppressed: false));
+        Check("DSH重接: 同一 pid(没换人) → 不动",
+            !LiveTakeover.DshShouldRetake(true, 100, 100, true, false));
+        Check("DSH重接: 身份没核实(PID 复用防护) → 不接",
+            !LiveTakeover.DshShouldRetake(true, 100, 200, false, false));
+        Check("DSH重接: 停止抑制窗口内 → 不接(不与收尾抢跑)",
+            !LiveTakeover.DshShouldRetake(true, 100, 200, true, suppressed: true));
+        Check("DSH重接: 跟踪对象已死 → 这条不管(收尾流程另有处置)",
+            !LiveTakeover.DshShouldRetake(trackerAlive: false, 100, 200, true, false));
+
+        // DSH: 面板没账时的外部实例收编
+        Check("DSH收编: 没账+无壳+已核实 → 接",
+            LiveTakeover.DshShouldAdoptExternal(true, shellUp: false, false, 200, true));
+        Check("DSH收编: 壳在跑 → 不收(host 归壳管)",
+            !LiveTakeover.DshShouldAdoptExternal(true, true, false, 200, true));
+        Check("DSH收编: 抑制窗口 → 不收",
+            !LiveTakeover.DshShouldAdoptExternal(true, false, true, 200, true));
+        Check("DSH收编: 已有账 → 不重复收",
+            !LiveTakeover.DshShouldAdoptExternal(false, false, false, 200, true));
+        Check("DSH收编: 未核实 → 不收",
+            !LiveTakeover.DshShouldAdoptExternal(true, false, false, 200, false));
+
+        // llama: 面板没账时的活体接管 / 进程死后的再接管
+        Check("llama接管: 没账+端口属主是 llama-server → 接",
+            LiveTakeover.LlamaShouldAdopt(true, false, 300, true));
+        Check("llama接管: 抑制窗口(刚点过停止) → 不接",
+            !LiveTakeover.LlamaShouldAdopt(true, true, 300, true));
+        Check("llama接管: 端口属主不是 llama(PID 复用防护) → 不接",
+            !LiveTakeover.LlamaShouldAdopt(true, false, 300, false));
+        Check("llama重接: 死 pid≠端口属主且是 llama → 接",
+            LiveTakeover.LlamaShouldRetakeAfterExit(400, 300, true));
+        Check("llama重接: 死 pid 就是端口属主(陈旧探测) → 不接",
+            !LiveTakeover.LlamaShouldRetakeAfterExit(300, 300, true));
+        Check("llama重接: 端口空 → 不接",
+            !LiveTakeover.LlamaShouldRetakeAfterExit(400, null, false));
     }
 
     private static void TestAgentApiHttp()

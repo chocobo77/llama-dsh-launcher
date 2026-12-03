@@ -26,6 +26,7 @@
     <Compile Include="..\..\LlamaDSH_Launcher_CS\Services\AgentConfirm.cs" Link="src\AgentConfirm.cs" />
     <Compile Include="..\..\LlamaDSH_Launcher_CS\Services\ProcLiveness.cs" Link="src\ProcLiveness.cs" />
     <Compile Include="..\..\LlamaDSH_Launcher_CS\Services\DshPluginRename.cs" Link="src\DshPluginRename.cs" />
+    <Compile Include="..\..\LlamaDSH_Launcher_CS\Services\LiveTakeover.cs" Link="src\LiveTakeover.cs" />
     <Compile Include="..\..\LlamaDSH_Launcher_CS\Services\BackendChoice.cs" Link="src\BackendChoice.cs" />
     <Compile Include="..\..\LlamaDSH_Launcher_CS\Services\LlamaLineage.cs" Link="src\LlamaLineage.cs" />
     <Compile Include="..\..\LlamaDSH_Launcher_CS\Models\ProfileConfig.cs" Link="src\ProfileConfig.cs" />

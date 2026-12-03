@@ -64,7 +64,24 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 
 	private CancellationTokenSource? _dshTailCts;
 
-	// python/pip/转换这条环境自动化链的取消源: 退出时取消, 免得 pip 挂起把启动流程永久钉住
+	// ===== 活体接管(12-03: DSH 内自主重启会让面板丢失进程控制) =====
+	// 刚点过"停止"后的抑制窗口(毫秒时刻, Environment.TickCount64 口径): 端口还没释放的
+	// 退出期不能把"正在死掉的旧实例"当成新实例接回来, 否则停止流程被接管分支抢跑
+	private long _dshTakeoverSuppressUntil;
+
+	private long _llamaTakeoverSuppressUntil;
+
+	// DSH 活体重接的后台身份探针单飞(含 HTTP 指纹, 最多 1.2s, 不能上 UI 线程)
+	private volatile bool _dshLiveAdoptInFlight;
+
+	// 去重缓存: 3080 属主探针只在新 pid 首次出现时做完整身份判定(WARN/收编都不刷屏)
+	private int _lastExternal3080Pid;
+
+	private int _lastRetakeWarnPid;
+
+	// llama 日志尾随(接管实例配了 --log-file 时续接日志源; 与 DSH 尾随互不干扰)
+	private CancellationTokenSource? _llamaTailCts;
+
 	private CancellationTokenSource? _envChainCts;
 
 	// 最近一次 AutoFill 提示集合（用于去重，避免击键刷屏）
@@ -4953,6 +4970,9 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		//IL_0229: Unknown result type (might be due to invalid IL or missing references)
 		//IL_0242: Expected O, but got Unknown
 		_llamaStartOutcome = "start_failed"; // 悲观默认: 下面每条提前 return 都是没拉起(契约 §1.2)
+		// 活体接管的启动竞态窗：本方法到 _llamaProc 赋值之间若 HealthCheck 恰好 tick，
+		// 别把自己正在拉起的进程当成"外部实例"接走（短抑制，失败后过期不影响后续接管）
+		_llamaTakeoverSuppressUntil = Environment.TickCount64 + 15000;
 		if (IsAlive(_llamaProc))
 		{
 			ShowNotice("Already running");
@@ -4963,8 +4983,8 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		try { prePort = GetLlamaPort(); } catch { prePort = 1234; }
 		if (ProcessHelper.FindProcessByPort(prePort).HasValue)
 		{
-			ShowNotice($"端口 {prePort} 已被占用（可能是遗留的 llama-server 进程）。\n请重启启动器以接管，或手动结束后再启动。", isError: true);
-			Log("[启动] 端口 " + prePort + " 已被占用, 放弃启动");
+			ShowNotice($"端口 {prePort} 已被占用（可能是遗留的或外部启动的 llama-server）。\n启动器会在几秒内自动接管它；也可手动结束后再启动。", isError: true);
+			Log("[启动] 端口 " + prePort + " 已被占用, 放弃启动（等待活体接管）");
 			return;
 		}
 		// 预检 2: 本地模型路径不存在时提前失败, 而不是等 llama 运行期报错
@@ -5187,6 +5207,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		if (_llamaProc != null && !IsAlive(_llamaProc))
 		{
 			int exitCode = 0;
+			int deadPid = _llamaProc.Id;
 			try
 			{
 				exitCode = _llamaProc.ExitCode;
@@ -5195,6 +5216,16 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			{
 			}
 			DisposeProc(ref _llamaProc);
+			// 活体重接：进程死了但端口上站着"另一个"llama-server（外部工具拉起的新实例/用户
+			// 手动重启）→ 不进收尾，直接把新实例接进来，面板与日志都不断档
+			int? owner = ProcessHelper.FindProcessByPort(SafeLlamaPort());
+			if (LiveTakeover.LlamaShouldRetakeAfterExit(deadPid, owner, owner.HasValue && LlamaPidIsServer(owner.Value)))
+			{
+				Log($"--- Llama 进程 {deadPid} 已退出(码 {exitCode})，端口上有新实例，活体接管 ---");
+				AdoptLlamaLive(owner.Value, freshInstance: true);
+				return;
+			}
+			StopLlamaLogTailer();
 			_llamaApi?.ResetLogMachine(); // 进程退出即清采集状态, 防止"假在线"冻结数据继续进图表
 			BtnLlamaStart.IsEnabled = true;
 			BtnLlamaStop.IsEnabled = false;
@@ -5244,6 +5275,9 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		{
 			return;
 		}
+		// 抑制窗口：收尾期间端口还没释放，活体接管分支不能把"正在退出的实例"当新实例接回来
+		_llamaTakeoverSuppressUntil = Environment.TickCount64 + 30000;
+		StopLlamaLogTailer();
 		int? pid = _llamaProc?.Id ?? ProcessHelper.FindProcessByPort(GetLlamaPort());
 		Log("--- 正在停止 Llama ---");
 		// 进程彻底退出前不允许再点启动，避免端口/显存还没释放就重复拉起。
@@ -6620,12 +6654,40 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		}
 	}
 
-	private void StartDshLogTailer(string path)
+	private void StartDshLogTailer(string path, bool startAtEnd = false)
 	{
 		StopDshLogTailer();
-		_dshTailCts = new CancellationTokenSource();
-		CancellationToken token = _dshTailCts.Token;
+		_dshTailCts = StartFileTailCore(path, "[dsh] ", startAtEnd);
+	}
+
+	/// <summary>接管实例的日志续接：从当前文件尾开始只读增量（整文件回放是启动路径的语义，
+	/// 接管续接要的是"不重放历史、不断流"）。</summary>
+	private void StartLlamaLogTailer(string path)
+	{
+		StopLlamaLogTailer();
+		_llamaTailCts = StartFileTailCore(path, "[llama] ", startAtEnd: true);
+	}
+
+	private void StopLlamaLogTailer()
+	{
+		try
+		{
+			_llamaTailCts?.Cancel();
+		}
+		catch
+		{
+		}
+		_llamaTailCts = null;
+	}
+
+	/// <summary>共享的文件尾随核：400ms 轮询增量、按最后完整行出队（不完整行等下一轮）。
+	/// startAtEnd=true 时首次打开定位到文件尾——续接语义；文件被轮替变短则回到 0（日志轮转兜底）。</summary>
+	private CancellationTokenSource StartFileTailCore(string path, string tag, bool startAtEnd)
+	{
+		CancellationTokenSource cts = new CancellationTokenSource();
+		CancellationToken token = cts.Token;
 		long pos = 0L;
+		bool seeded = false;
 		Task.Run(async delegate
 		{
 			while (!token.IsCancellationRequested)
@@ -6636,6 +6698,11 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 					{
 						using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
 						{
+							if (!seeded)
+							{
+								pos = startAtEnd ? stream.Length : 0L;
+								seeded = true;
+							}
 							if (stream.Length < pos)
 							{
 								pos = 0L;
@@ -6654,7 +6721,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 										string[] array = text2.Split(new string[2] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
 										foreach (string value in array)
 										{
-											_logPending.Enqueue(("[dsh] " + value, "INFO"));
+											_logPending.Enqueue((tag + value, "INFO"));
 										}
 									}
 								}
@@ -6675,6 +6742,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 				}
 			}
 		}, token);
+		return cts;
 	}
 
 	private void StopDshLogTailer()
@@ -6901,6 +6969,8 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			DisposeProc(ref _dshProc);
 			SaveState();
 			Log($"DSH wrapper {num}->{num2.Value}");
+			// 接缝行：agent 客户端(BootId 未变)与面板都能看到"进程换人了，账没断"
+			_logPending.Enqueue(("── DSH 进程已更替 " + num + "→" + num2.Value + "（wrapper 让位，控制与日志续接）──", "INFO"));
 		}
 		else
 		{
@@ -6929,6 +6999,8 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 
 	private void StopDsh()
 	{
+		// 抑制窗口：停止收尾期间 3080/3090 未必马上让位，活体接管不能把"正在死的实例"接回来
+		_dshTakeoverSuppressUntil = Environment.TickCount64 + 45000;
 		// 桌面壳与 Web host 都要清（在场才动手）：停止就是停止，不按界面方式挑对象。
 		// 壳的收尾在 FinishStopShellAsync 后台核对（3090 让位才报"已停止"，残留如实报停止失败）。
 		bool shellWasUp = ShellUp();
@@ -10287,6 +10359,21 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		{
 			OnDshDone();
 		}
+		// ===== 活体接管(12-03)：跟踪对象活着但 3080 属主已换人 = DSH 内自主重启/自更新 =====
+		// 停止按钮对着旧 pid 就是"丢失进程控制"；这里后台核实身份后把新 pid 接进来
+		if (_dshTracker != null && !_dshTracker.Poll().HasValue)
+		{
+			LiveRetakeDshIfNeeded(_dshTracker.Pid);
+		}
+		// ===== 活体接管：面板没账但端口上有 DSH/llama(外部拉起的新实例) =====
+		if (_dshProc == null && _dshTracker == null && !_dshShellStopping)
+		{
+			LiveAdoptExternalDshIfNeeded();
+		}
+		if (_llamaProc == null)
+		{
+			LiveAdoptLlamaIfNeeded();
+		}
 		// 桌面壳状态收敛（仅当面板没有自己的 Web host 在场时）：壳进程与 3090 端口互证。
 		// 开机自启/手动双击等外部入口启动的壳也被接管显示；壳单独退出时恢复启动按钮。
 		if (_dshProc == null && _dshTracker == null && !_dshShellStopping)
@@ -10527,6 +10614,213 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		{
 			SaveState();
 		}
+		// 接管路径的日志续接：本面板启动过的日志文件还在且尾随已停（启动器重启后的接管）→ 从文件尾挂回，
+		// 不重放历史（startAtEnd），面板里只出现增量；接管边界写一行分隔，客户端日志游标(BootId 不变)自然续接
+		_logPending.Enqueue(("── DSH 接管 pid=" + pid + "（" + logPrefix + "）：控制续接，日志随源文件继续 ──", "INFO"));
+		if (_dshTailCts == null && _dshBootLogPath != null && File.Exists(_dshBootLogPath))
+		{
+			StartDshLogTailer(_dshBootLogPath, startAtEnd: true);
+		}
+	}
+
+	// ===== 活体接管（12-03 事故：DSH 内自主重启 → 面板丢失进程控制） =====
+
+	/// <summary>跟踪中的 DSH 换了人：3080 属主已不是跟踪 pid。身份核实（含提权场景的 HTTP
+	/// 指纹兜底）放后台单飞做——绝不在 5s 定时器里同步做最多 1.2s 的探针。</summary>
+	private void LiveRetakeDshIfNeeded(int trackedPid)
+	{
+		if (Environment.TickCount64 < _dshTakeoverSuppressUntil)
+		{
+			return; // 抑制窗口内不探针不接：收尾期的重接决策全都作废，省掉整窗的空转探针
+		}
+		int? owner = ProcessHelper.FindProcessByPort(DshIdentity.DshPort);
+		if (!owner.HasValue || owner.Value == trackedPid || owner.Value == _lastRetakeWarnPid || _dshLiveAdoptInFlight)
+		{
+			return; // 已被身份判定拒绝过的 pid 不再反复探针（每个新 pid 只判一次）
+		}
+		int newPid = owner.Value;
+		ProbeDshInBackground(newPid, delegate (int pid2, DshIdentity.Verdict v)
+		{
+			bool trackerAlive = _dshTracker != null && !_dshTracker.Poll().HasValue;
+			if (LiveTakeover.DshShouldRetake(trackerAlive, trackedPid, pid2, v.Ok,
+					suppressed: Environment.TickCount64 < _dshTakeoverSuppressUntil))
+			{
+				FinishDshRetake(trackedPid, pid2);
+			}
+			else if (!v.Ok && trackerAlive && _lastRetakeWarnPid != pid2)
+			{
+				_lastRetakeWarnPid = pid2;
+				Log($"[接管] 3080 新进程 {pid2} 身份未确认（{v.Reason}），不接管——若它真是 DSH，" +
+					"以管理员身份运行启动器即可接管", "WARN");
+			}
+		});
+	}
+
+	/// <summary>面板没账时的外部 DSH 收编（外部入口拉起的新实例；壳在跑时不收——壳自己管 host）。</summary>
+	private void LiveAdoptExternalDshIfNeeded()
+	{
+		if (Environment.TickCount64 < _dshTakeoverSuppressUntil || _dshLiveAdoptInFlight)
+		{
+			return;
+		}
+		int? owner = ProcessHelper.FindProcessByPort(DshIdentity.DshPort);
+		if (!owner.HasValue || owner.Value == _lastExternal3080Pid)
+		{
+			return; // 同一个 pid 只判一次; 探针结论已按当时身份处理过
+		}
+		_lastExternal3080Pid = owner.Value;
+		int newPid = owner.Value;
+		ProbeDshInBackground(newPid, delegate (int pid2, DshIdentity.Verdict v)
+		{
+			bool nothingTracked = _dshProc == null && _dshTracker == null;
+			bool suppressed = Environment.TickCount64 < _dshTakeoverSuppressUntil;
+			if (LiveTakeover.DshShouldAdoptExternal(nothingTracked, ShellUp(), suppressed, pid2, v.Ok))
+			{
+				AttachDsh(pid2, "[接管] 检测到外部启动的 DSH", saveState: true, v);
+			}
+		});
+	}
+
+	/// <summary>后台单飞身份探针（进程名→命令行→HTTP 指纹），结论回 UI 线程由调用方决策。</summary>
+	private void ProbeDshInBackground(int newPid, Action<int, DshIdentity.Verdict> onUi)
+	{
+		if (_dshLiveAdoptInFlight)
+		{
+			return;
+		}
+		_dshLiveAdoptInFlight = true;
+		string dd = EffectiveDshDir();
+		Task.Run(delegate
+		{
+			DshIdentity.Verdict v;
+			try
+			{
+				v = ProcessHelper.DshIdentityProbe(newPid, dd);
+			}
+			catch (Exception ex)
+			{
+				_dshLiveAdoptInFlight = false;
+				LogError(ex, "DSH 活体接管身份探针失败");
+				return;
+			}
+			((DispatcherObject)this).Dispatcher.BeginInvoke((Delegate)(Action)delegate
+			{
+				_dshLiveAdoptInFlight = false;
+				try
+				{
+					onUi(newPid, v);
+				}
+				catch (Exception ex)
+				{
+					LogError(ex, "DSH 活体接管回填失败");
+				}
+			}, Array.Empty<object>());
+		});
+	}
+
+	/// <summary>DSH 自主重启的重接落账：换 tracker、存状态、日志写一行接缝（BootId 不变，
+	/// agent 客户端的日志游标自然续接；若新旧进程共用同一份重定向日志文件，尾随也自然续接）。</summary>
+	private void FinishDshRetake(int oldPid, int newPid)
+	{
+		if (_dshTracker == null || _dshTracker.Pid != oldPid)
+		{
+			return; // 状态已变（停止/又换人），本次结论作废
+		}
+		_dshTracker = new ProcessTracker(newPid);
+		SaveState();
+		Log($"[接管] DSH 已自主重启 {oldPid}→{newPid}，进程控制续接");
+		_logPending.Enqueue(("── DSH 进程已更替 " + oldPid + "→" + newPid + "（活体接管；日志源同文件则继续）──", "INFO"));
+		// 与 AttachDsh 同款兜底：尾随若已停而本面板日志文件还在 → 从文件尾挂回（不重放历史）
+		if (_dshTailCts == null && _dshBootLogPath != null && File.Exists(_dshBootLogPath))
+		{
+			StartDshLogTailer(_dshBootLogPath, startAtEnd: true);
+		}
+	}
+
+	/// <summary>采集线程/UI 定时器里的端口读取：GetLlamaPort 直读控件可能抛（配置未就绪等），
+	/// 调用点按既有惯例兜 1234（自动发现口径）。</summary>
+	private int SafeLlamaPort()
+	{
+		try
+		{
+			return GetLlamaPort();
+		}
+		catch
+		{
+			return 1234;
+		}
+	}
+
+	/// <summary>llama 活体接管：面板没账/进程已死，但 llama 端口属主是 llama-server 本尊
+	///（进程名核实，与启动时状态文件接管的 PID 复用防护同口径）。</summary>
+	private void LiveAdoptLlamaIfNeeded()
+	{
+		if (Environment.TickCount64 < _llamaTakeoverSuppressUntil)
+		{
+			return;
+		}
+		int? owner = ProcessHelper.FindProcessByPort(SafeLlamaPort());
+		if (!owner.HasValue || !LlamaPidIsServer(owner.Value))
+		{
+			return;
+		}
+		if (LiveTakeover.LlamaShouldAdopt(nothingTracked: _llamaProc == null, suppressed: false,
+				portOwnerPid: owner, portOwnerIsLlama: true))
+		{
+			AdoptLlamaLive(owner.Value, freshInstance: true);
+		}
+	}
+
+	private static bool LlamaPidIsServer(int pid)
+	{
+		try
+		{
+			using Process p = Process.GetProcessById(pid);
+			return p.ProcessName.StartsWith("llama-server", StringComparison.OrdinalIgnoreCase);
+		}
+		catch
+		{
+			return false; // pid 已不存在/读不到：不是可接管对象
+		}
+	}
+
+	/// <summary>把端口上核实过的 llama-server 接管进面板：按钮/状态切换、采集基线归零、
+	/// 日志按 --log-file 续接（stdout 管道对外部进程不可得，如实告知）。</summary>
+	private void AdoptLlamaLive(int pid, bool freshInstance)
+	{
+		Process p;
+		try
+		{
+			p = Process.GetProcessById(pid);
+		}
+		catch (Exception ex)
+		{
+			Log("[接管] llama 进程 " + pid + " 已不存在，放弃接管: " + ex.Message);
+			return;
+		}
+		_llamaProc = p;
+		// 新实例的计数/时序基线归零：旧采集机器状态续用会把"假在线"的旧数据冻进图表
+		_llamaApi?.ResetLogMachine();
+		BtnLlamaStart.IsEnabled = false;
+		BtnLlamaStop.IsEnabled = true;
+		// 重启按钮与停止同态(仅运行中可重启; 状态镜像由本行维护)
+		BtnLlamaRestart.IsEnabled = BtnLlamaStop.IsEnabled;
+		SetLlamaStatus("● 接管运行中", StatusGreen);
+		Log($"[接管] 检测到 llama-server(pid={pid}) 在端口 {SafeLlamaPort()} 运行（非本面板启动），已接管；「停止 Llama」可停它");
+		_logPending.Enqueue(("── llama 进程接管 pid=" + pid + "：API 监测继续"
+			+ (freshInstance ? "，新实例采集基线已归零" : "") + " ──", "INFO"));
+		// 日志续接：方案里配了 --log-file 就从文件尾挂尾随（外部重启的 llama 只要仍写同一文件即无缝）
+		if (TryGetParamValue("log-file", out string lf) && !string.IsNullOrWhiteSpace(lf))
+		{
+			string logPath = lf.Trim().Trim('"');
+			StartLlamaLogTailer(logPath);
+			Log("[接管] 已挂 llama 日志尾随（从当前文件尾续）: " + logPath);
+		}
+		else
+		{
+			Log("[接管] 当前方案未配 --log-file：接管实例无过程日志，仅 API 监测（要续接日志请在参数里配 --log-file）", "WARN");
+		}
+		SaveState();
 	}
 
 	private void ClearStateFor(string svc)
