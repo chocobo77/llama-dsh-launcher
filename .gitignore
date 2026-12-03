@@ -1,0 +1,90 @@
+# ===== 白名单式：默认全不入库，只放行必要文件 =====
+# 白名单式：默认不入库，只放行构建与运行所需文件；文档、截图、参考资料与工具产物不入库。
+# 注意：installer.iss / InstallScope.cs 等代码注释里仍写着 docs/API-CONTRACT.md 这类路径，
+# 这些引用在公开仓库里现在是打不开的——文档只在本地维护。
+/*
+
+# 根级必要文件
+!/.gitattributes
+!/.gitignore
+!/LICENSE
+!/README.md
+!/一键封包.cmd
+
+# 必要目录
+!/LlamaDSH_Launcher_CS/
+!/LlamaDSH_Launcher_Linux/
+!/cli/
+!/gputemp/
+!/tests/
+!/dsh-desktop-tauri/
+
+# ===== 放行目录内部仍要排除的生成物/本地产物 =====
+bin/
+obj/
+publish/
+*.user
+*.suo
+*.userprefs
+
+# 签名配置含证书路径, 严禁入库(模板 .example 才入库)
+LlamaDSH_Launcher_CS/signtool-config.inc
+*.pfx
+
+# 安装包产物 / 暂存
+installer_output/
+installer_staging/
+LlamaDSH_Launcher_CS/installer_staging_linux/
+
+# 由 gputemp/ 构建后拷进来的产物
+LlamaDSH_Launcher_CS/gputemp/gputemp.exe
+LlamaDSH_Launcher_CS/gputemp/gputemp.sys
+
+# IDE / OS / 测试 / 日志
+.vs/
+.vscode/
+.idea/
+TestResults/
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.log
+pack_run.log
+
+# Python 字节码 / Linux 发布产物 / 调试截图
+__pycache__/
+*.pyc
+LlamaDSH_Launcher_Linux/dist/
+LlamaDSH_Launcher_Linux/gui-test-screenshots/
+
+# 本地运行配置(含机器本地路径/方案)
+LlamaDSH_Launcher_config.json
+shell_payload/
+
+
+
+# ===== 图标与文档：只入库构建实际引用的部分 =====
+# Tauri 只出 Windows nsis 包：tauri.conf.json 的 bundle.icon 只引用 32x32.png / 128x128.png / icon.ico。
+# 其余平台图标全部由 `pnpm run icon`(源图 icon-src/icon.png) 现场生成，不入库。
+dsh-desktop-tauri/src-tauri/icons/android/
+dsh-desktop-tauri/src-tauri/icons/ios/
+dsh-desktop-tauri/src-tauri/icons/Square*.png
+dsh-desktop-tauri/src-tauri/icons/StoreLogo.png
+dsh-desktop-tauri/src-tauri/icons/128x128@2x.png
+dsh-desktop-tauri/src-tauri/icons/64x64.png
+dsh-desktop-tauri/src-tauri/icons/icon.icns
+dsh-desktop-tauri/src-tauri/icons/icon.png
+# tauri 子项目文档树：本地维护（README.md / README.zh.md 已够上手）
+dsh-desktop-tauri/docs/
+# vendored 第三方二进制(上游发布物, 非本仓库产物) 与只剩 bin/obj 的本机探针
+vendor/
+WmiProbe/
+# Python 虚拟环境 / 打包中间物
+venv/
+.venv/
+*.egg-info/
+.pytest_cache/
+.vs/
+*.binlog
+*.tmp
+*.bak

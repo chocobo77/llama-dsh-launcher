@@ -1,0 +1,23 @@
+# Auto detect text files and perform LF normalization
+* text=auto
+
+# Source code
+*.cs text eol=crlf
+*.xaml text eol=crlf
+*.csproj text eol=crlf
+*.sln text eol=crlf
+*.iss text eol=crlf
+# 批处理必须是 CRLF：cmd.exe 解析 LF-only 的 .cmd 会吃字符/标签错乱
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.md text eol=lf
+# shell 脚本必须 LF: autocrlf 下检出成 CRLF 会让 Linux 侧 bash 报 bad interpreter
+*.sh text eol=lf
+*.py text eol=lf
+
+# Binary files
+*.png binary
+*.jpg binary
+*.ico binary
+*.exe binary
+*.dll binary

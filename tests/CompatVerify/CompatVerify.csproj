@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    「上游改名引用」兼容面的端到端验证 harness。
+    SmokeTests 零依赖，编不进 DshCompatService（它依赖整个主工程），所以「闸门 + 写盘 + 复检」
+    这段只能这样验：引用已构建的主程序 DLL 直接调公开方法。用法见同目录 README.md。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>LauncherCompatVerify</RootNamespace>
+    <AssemblyName>CompatVerify</AssemblyName>
+    <UseWPF>true</UseWPF>
+    <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <!-- 主程序 bin 里的 System.Management 拖进 System.CodeDom 9.0，与本 TFM 的 8.0 冲突只是 MSB3277 提示，
+         不影响调用主程序 DLL；harness 不需要看到这条噪音。 -->
+    <NoWarn>MSB3277</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="LlamaDSH_Launcher">
+      <HintPath>..\..\LlamaDSH_Launcher_CS\bin\Release\net8.0-windows\LlamaDSH_Launcher.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+
+</Project>
