@@ -42,6 +42,23 @@ _REAL_LOG_DIR = _applog_top.LOG_DIR
 _SELFTEST_HOME = tempfile.mkdtemp(prefix="llamadsh_selftest_home_")
 _applog_top.LOG_DIR = os.path.join(_SELFTEST_HOME, "logs")
 
+# 配置同理, 且后果重得多(2026-12-05 事故): §36 调了真的登记接口 → persist_config →
+# 经 ~/.llamadsh_config_path.json 把用户 ~/文档 里的真配置整份覆盖成夹具。逐个调用点去补
+# persist_config 补不全——只挡"当前写过的那几处", 下次新加的测试照样漏。这里把 state 的
+# 三个落点(配置目录指针 / 状态 / 构建基线)整体指到临时家目录: 任何测试无论怎么调被测代码,
+# 写的都是 _SELFTEST_HOME 下的文件。state 只在 import 时读一次模块常量, 故必须在 import
+# state/main 之前改; 第 38 节再反向验证这层隔离是真的。
+import state as _state_top          # noqa: E402
+_REAL_CFG_POINTER = _state_top.CFG_PATH_FILE
+_REAL_CONFIG_DIR = _state_top.get_config_dir()
+_REAL_CONFIG_FILE = _state_top.config_file_path()
+_REAL_HOME = _state_top._HOME
+_state_top._HOME = os.path.join(_SELFTEST_HOME, "home")
+os.makedirs(_state_top._HOME, exist_ok=True)
+_state_top.CFG_PATH_FILE = os.path.join(_SELFTEST_HOME, "home", ".llamadsh_config_path.json")
+_state_top.STATE_FILE = os.path.join(_SELFTEST_HOME, "home", ".dsh_launcher_state.json")
+_state_top.BUILD_STATE_FILE = os.path.join(_SELFTEST_HOME, "home", ".llamadsh_dsh_build.json")
+
 FAILS = []
 
 
@@ -1864,6 +1881,20 @@ try:
           _st8 == 400 and "profile 必须是对象" in _bd8
           and _st9 == 400 and "dir 必须是字符串" in _bd9
           and _st10 == 400 and "JSON 对象" in _bd10, str((_st8, _bd8[:70], _st9, _bd9[:70])))
+    # 2026-12-05 真机事故: dsh/backup 与 dsh/restore 的 profile 是**名字**("web"), 被上面对象校验
+    # 挡成 400 → 恢复/备份按钮一点就失败。必须走真 HTTP 处理器断言"到了业务层"而不是只断言函数。
+    for _rt38 in ("dsh/backup", "dsh/restore"):
+        _s38, _b38 = _req6("POST", "/api/" + _rt38, tok=_tok6,
+                           body={"profile": "web", "zip": "/nonexistent-%s.zip" % _rt38.replace("/", "-"),
+                                 "inspect": "/nonexistent.zip"})
+        check("dsh/backup|restore 的 profile 是名字: {profile:\"web\"} 不得被形状校验挡成 400(%s)" % _rt38,
+              _s38 != 400 and "必须是对象" not in _b38, str((_s38, _b38[:120])))
+    _st38c, _bd38c = _req6("POST", "/api/dsh/plugins/audit", tok=_tok6, body={"profile": ["web"]})
+    check("反向对照: 方案对象路由上 profile 给成列表仍要 400(放宽只限 dsh/backup|restore)",
+          _st38c == 400 and "profile 必须是对象" in _bd38c, str((_st38c, _bd38c[:80])))
+    _st38d, _bd38d = _req6("POST", "/api/dsh/restore", tok=_tok6, body={"profile": {"x": 1}, "zip": "a.zip"})
+    check("反向对照: dsh/restore 的 profile 给成对象要 400(名字路由不接受方案对象)",
+          _st38d == 400 and "profile 必须是字符串" in _bd38d, str((_st38d, _bd38d[:80])))
     _err6f = os.path.join(_h6, ".dsh_launcher_logs", "error.log")
     _err6t = io.open(_err6f, encoding="utf-8", errors="replace").read() if os.path.isfile(_err6f) else ""
     check("形状错的请求不得在服务错误日志里留下 traceback(真事故的密度不能被稀释)",
@@ -3600,7 +3631,8 @@ check("对照: 预算窗口结束后同一候选链必须恢复正常(不得把�
 _app24 = io.open(os.path.join(APP, "webui", "app.js"), encoding="utf-8").read()
 check("检查更新两个入口的前端超时必须与服务端预算同量级(不是默认 12s)",
       'api("toolchains/check_update", {}, 30000)' in _app24
-      and 'api("update/check", { target: "dsh", dir }, 30000)' in _app24,
+      # DSH 侧 2026-12-05 起为 900s: 首次要抓全量历史(直连 120s 封顶 + 最多 3 个镜像 × 240s)
+      and 'api("update/check", { target: "dsh", dir }, 900000)' in _app24,
       str([l.strip() for l in _app24.splitlines() if "30000" in l][:2]))
 _sig24 = [l.strip() for l in _app24.splitlines() if "signal timed out" in l]
 check("浏览器中止必须翻译成人话(请求名 + 秒数), 原文案只允许出现在注释里",
@@ -3632,6 +3664,38 @@ check("自检的日志必须落在自己的临时目录, ~/.dsh_launcher_logs �
 check("core/applog/main/toolchain 必须共用同一份 LOG_DIR(改一处仍会写真目录)",
       core.applog.LOG_DIR == main.applog.LOG_DIR == toolchain.applog.LOG_DIR == _applog_top.LOG_DIR,
       str((core.applog.LOG_DIR, main.applog.LOG_DIR, toolchain.applog.LOG_DIR)))
+# 23.7 配置隔离(2026-12-05 事故的回归点): 当时 §36 调真的 add_installed → persist_config,
+#      把用户 ~/文档 的真配置整份覆盖。断言不挡"某几个调用点", 挡的是 state 的三个落点本身:
+#      无论谁调 save_config / update_state / save_build_state, 真文件一个字节都不能动。
+def _sig38(p):
+    try:
+        st = os.stat(p)
+        return (st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+
+
+_real_sig38 = {p: _sig38(p) for p in (_REAL_CONFIG_FILE, _REAL_CFG_POINTER, _state_top.STATE_FILE)
+               if p.startswith(_REAL_HOME)}
+# STATE_FILE 已被改指临时目录, 真状态文件路径按原名重建
+for _nm38 in (".dsh_launcher_state.json", ".llamadsh_dsh_build.json"):
+    _p38 = os.path.join(_REAL_HOME, _nm38)
+    _real_sig38[_p38] = _sig38(_p38)
+_snapshot38 = _state_top.default_config()
+_snapshot38["Profiles"] = {"selftest38": dict(_state_top.default_profile())}
+_snapshot38["CurrentProfile"] = "selftest38"
+_state_top.save_config(_snapshot38)
+_state_top.update_state(LlamaPid=3801)
+_state_top.save_build_state("selftest38")
+_wrote38 = _state_top.config_file_path()
+_sig_after38 = {p: _sig38(p) for p in _real_sig38}
+check("自检里 save_config 必须落在临时家目录, 不得写真实配置目录",
+      _wrote38.startswith(_SELFTEST_HOME) and os.path.exists(_wrote38), _wrote38)
+check("save_config/update_state/save_build_state 之后真实配置/指针/状态文件字节与 mTime 不变",
+      _sig_after38 == _real_sig38,
+      str([p for p in _real_sig38 if _sig_after38[p] != _real_sig38[p]]))
+check("main 持有的是同一个 state 模块(改了 state 常量 main 却用旧路径 = 隔离失效)",
+      main.state is _state_top and main.state.CFG_PATH_FILE.startswith(_SELFTEST_HOME))
 # 23.6 磁盘行是后台首刷的, 缓存冷的时候 sample_system 拿到空列表: 以前面板把"还没采到"
 #      直接显示成"没有盘"(实测: 服务启动后第一次 /api/monitor 是 0 行, 第二次才有 4 行)。
 _dc23, _real_dc23 = dict(monitor._disk_rows), monitor._disk_rows_cached
@@ -5604,6 +5668,113 @@ check("候选链: 非 GitHub 域族(本地/自建源)恒单候选直连, GitHub 
       and len(_c36b) > 1 and all("github.com" in u for u in _c36b)
       and len(_c36c) > 1 and all("api.github.com" in u for u in _c36c),
       str(_c36a) + " / " + str(len(_c36b)) + " / " + str(len(_c36c)))
+
+# 39. DSH 本地源码快照的更新路径(2026-12-05 真机: ~/.local/share/deepseek-harness 是单提交、
+#     无远端的快照, "检查更新"只弹"没有配置 git 远端", 用户没法更新)。全部用真 git 仓库行为级验证:
+#     上游 = 本地裸仓库(两个提交), 快照 = 另起根提交、内容等于上游第一个提交、不配远端。
+_up39 = os.path.join(_tmp, "up39.git")
+_seed39 = os.path.join(_tmp, "seed39")
+_sn39 = os.path.join(_tmp, "snap39")
+_sp24.run(["git", "init", "-q", "--bare", "-b", "master", _up39], capture_output=True)
+os.makedirs(_seed39)
+_io39 = io.open(os.path.join(_seed39, "a.txt"), "w", encoding="utf-8"); _io39.write("1\n"); _io39.close()
+_git24(_seed39, "init", "-q", "-b", "master")
+_git24(_seed39, "add", "a.txt"); _git24(_seed39, "commit", "-q", "-m", "c1")
+_c39_1 = _git24(_seed39, "rev-parse", "HEAD").stdout.strip()
+_git24(_seed39, "remote", "add", "origin", _up39)
+_git24(_seed39, "push", "-q", "origin", "master")
+_io39 = io.open(os.path.join(_seed39, "a.txt"), "w", encoding="utf-8"); _io39.write("2\n"); _io39.close()
+_git24(_seed39, "commit", "-q", "-am", "c2")
+_c39_2 = _git24(_seed39, "rev-parse", "HEAD").stdout.strip()
+_git24(_seed39, "push", "-q", "origin", "master")
+# 快照: 只带 c1 的文件, 新根提交, 无远端 (与本机形态一致)
+os.makedirs(_sn39)
+_io39 = io.open(os.path.join(_sn39, "a.txt"), "w", encoding="utf-8"); _io39.write("1\n"); _io39.close()
+_git24(_sn39, "init", "-q", "-b", "master")
+_git24(_sn39, "add", "a.txt"); _git24(_sn39, "commit", "-q", "-m", "chore: local source snapshot")
+_sn_head39 = _git24(_sn39, "rev-parse", "HEAD").stdout.strip()
+_r39a = updates.dsh_check_update(_sn39)
+check("快照(无远端)检查更新: cause=no_remote 且带 adoptable/upstream(前端据此给一键指向)",
+      _r39a.get("cause") == "no_remote" and _r39a.get("adoptable") is True
+      and _r39a.get("upstream") == updates.DSH_UPSTREAM
+      and "deepseek-ai" in updates.DSH_UPSTREAM, str(_r39a)[:200])
+_ok39, _m39 = updates.dsh_set_upstream(_sn39, _up39)
+_has39 = _git24(_sn39, "remote").stdout.split()
+check("dsh_set_upstream: 只做 remote add(工作区/HEAD 一个字节不动)",
+      _ok39 is True and _has39 == ["origin"]
+      and _git24(_sn39, "rev-parse", "HEAD").stdout.strip() == _sn_head39
+      and _git24(_sn39, "status", "--porcelain").stdout.strip() == "", str((_ok39, _m39, _has39)))
+_ok39b, _m39b = updates.dsh_set_upstream(_sn39, "https://example.invalid/other.git")
+check("反向对照: 已有远端时必须拒绝, 绝不覆盖用户自己配的 origin",
+      _ok39b is False and "不覆盖" in _m39b
+      and _git24(_sn39, "remote", "get-url", "origin").stdout.strip() == _up39, str((_ok39b, _m39b)))
+_r39c = updates.dsh_check_update(_sn39)
+check("指上游后检查: 不再报错, 识别为 snapshot 且 ahead=1/behind=2(快照与上游无共同祖先)",
+      not _r39c.get("error") and _r39c.get("snapshot") is True
+      and _r39c.get("ahead") == 1 and _r39c.get("behind") == 2, str(_r39c)[:200])
+_r39d = updates.dsh_check_update(_seed39)
+check("反向对照: 正常克隆(非单提交)不得被标成 snapshot",
+      not _r39d.get("error") and _r39d.get("snapshot") is False and _r39d.get("ahead") == 0, str(_r39d)[:160])
+# 工作区不干净: 拒绝且零改动
+_io39 = io.open(os.path.join(_sn39, "a.txt"), "w", encoding="utf-8"); _io39.write("mine\n"); _io39.close()
+_io39 = io.open(os.path.join(_sn39, "notes.txt"), "w", encoding="utf-8"); _io39.write("x\n"); _io39.close()
+_ok39d, _m39d = updates.dsh_pull(_sn39, lambda t: None)
+check("快照对齐: 工作区不干净必须拒绝并列出改动(未跟踪文件也在内), 拒绝后零改动",
+      _ok39d is False and "工作区不干净" in _m39d and "notes.txt" in _m39d
+      and _git24(_sn39, "rev-parse", "HEAD").stdout.strip() == _sn_head39
+      and io.open(os.path.join(_sn39, "a.txt"), encoding="utf-8").read() == "mine\n"
+      and not [b for b in _git24(_sn39, "branch", "--list", "launcher-snapshot-*").stdout.split()],
+      str((_ok39d, _m39d[:160])))
+_git24(_sn39, "checkout", "-q", "--", "a.txt"); os.remove(os.path.join(_sn39, "notes.txt"))
+_logs39 = []
+_ok39e, _m39e = updates.dsh_pull(_sn39, _logs39.append)
+_b39 = [b for b in _git24(_sn39, "branch", "--list", "launcher-snapshot-*").stdout.split()]
+check("快照对齐: 干净工作区 → 当前分支对齐到上游头, 旧快照保留在 launcher-snapshot-* 分支",
+      _ok39e is True and _git24(_sn39, "rev-parse", "HEAD").stdout.strip() == _c39_2
+      and len(_b39) == 1 and _b39[0].endswith(_sn_head39[:8])
+      and _git24(_sn39, "rev-parse", _b39[0]).stdout.strip() == _sn_head39
+      and io.open(os.path.join(_sn39, "a.txt"), encoding="utf-8").read() == "2\n"
+      and "重建" in _m39e, str((_ok39e, _m39e[:160], _b39)))
+_r39f = updates.dsh_check_update(_sn39)
+check("对齐后再检查: 已是最新(behind=0, 非快照), 走回普通 pull 路径",
+      not _r39f.get("error") and _r39f.get("behind") == 0 and _r39f.get("snapshot") is False, str(_r39f)[:160])
+_js39 = io.open(os.path.join("webui", "app.js"), encoding="utf-8").read()
+check("webui: 无远端对话框给'指向上游并检查', 单提交快照给'对齐到上游'而不是'有未推送提交'",
+      'api("update/dsh_remote"' in _js39 and "r.cause === \"no_remote\" && r.adoptable" in _js39
+      and "if (r.snapshot) {" in _js39 and _js39.index("if (r.snapshot) {") < _js39.index("if (r.ahead > 0) {"), "")
+check("路由表: update/dsh_remote 已注册(前端有入口但服务端没路由 = 一键指向必 404)",
+      ("update/dsh_remote",) in main.ROUTES, "")
+# 直连低速守卫: 被黑洞的直连必须在 lowSpeedTime 内让位给镜像, 而不是等满 120s
+_src39 = io.open("updates.py", encoding="utf-8").read()
+check("直连 fetch 带 http.lowSpeedTime 守卫(直连被黑洞时 ~20s 内转镜像, 不再等满超时)",
+      "http.lowSpeedTime=20" in _src39 and "_git_fetch_budget(" in _src39 and "dsh_dir, direct_timeout)" in _src39 and "direct_timeout=120" in _src39, "")
+# 39.1 抓取超时必须**整组**杀掉: subprocess.run(timeout=) 只杀直接子进程 git, 下面的 remote-https /
+#      index-pack 成孤儿继续下载并往 tmp_pack_* 写(真机实测 index-pack 在父进程死后还在跑)。
+#      用假 git 脚本复现"父进程 + 长寿命子进程 + 半截包"形态, 行为级断言三者都被收干净。
+_fg39 = os.path.join(_tmp, "fakegit39")
+os.makedirs(_fg39, exist_ok=True)
+_io39 = io.open(os.path.join(_fg39, "git"), "w", encoding="utf-8")
+_io39.write("#!/bin/sh\nmkdir -p .git/objects/pack\n"
+            "sleep 6" "0 &\necho partial > .git/objects/pack/tmp_pack_fake39\nwait\n")
+_io39.close()
+os.chmod(os.path.join(_fg39, "git"), 0o755)
+_fw39 = os.path.join(_tmp, "fetchwork39")
+os.makedirs(_fw39, exist_ok=True)
+_path39 = os.environ.get("PATH")
+os.environ["PATH"] = _fg39 + os.pathsep + _path39
+try:
+    _t039 = time.time()
+    _rc39, _err39, _to39 = updates._git_fetch_budget(["fetch", "origin"], _fw39, 2)
+finally:
+    os.environ["PATH"] = _path39
+_dt39 = time.time() - _t039
+# pgrep 模式写成 "6[0]": 这套自测常被包在 bash -c 里跑, 命令行里若原样出现 "sleep 60" 会被 pgrep -f 自匹配
+_orphan39 = _sp24.run(["pgrep", "-f", "sleep 6[0]"], capture_output=True, text=True).stdout.split()
+check("抓取超时: 按预算及时返回并标记超时, stderr 说明已中止",
+      _to39 is True and _rc39 != 0 and _dt39 < 10 and "已中止" in _err39, str((_to39, _rc39, round(_dt39, 1))))
+check("抓取超时: 整组杀掉(不留 index-pack 式孤儿子进程), 并清掉半截 tmp_pack_*",
+      not _orphan39 and not os.path.exists(os.path.join(_fw39, ".git", "objects", "pack", "tmp_pack_fake39")),
+      str(_orphan39))
 
 shutil.rmtree(_SELFTEST_HOME, ignore_errors=True)
 shutil.rmtree(_tmp, ignore_errors=True)

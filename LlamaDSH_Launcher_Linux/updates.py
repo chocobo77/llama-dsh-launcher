@@ -14,6 +14,7 @@ import json
 import time
 import zipfile
 import shutil
+import signal
 import subprocess
 
 
@@ -425,10 +426,11 @@ def dsh_git_state(dsh_dir):
     rc, remotes, _ = _git(dsh_dir, "remote")
     if rc != 0 or not remotes:
         return "no_remote", ("该 DSH 目录没有配置 git 远端(不是网络问题):它只是一个本地源码快照"
-                             "%s。要能检查更新, 先给它指上游, 例如:\n"
+                             "%s。\n"
+                             "启动器可以一键把它指到上游 %s(只 git remote add, 不动工作区和历史), 或手动:\n"
                              "  git -C \"%s\" remote add origin <DSH 源码仓库地址>\n"
                              "之后再点检查更新即可。" %
-                             ("(构建基线 commit %s)" % head if head else "", dsh_dir))
+                             ("(构建基线 commit %s)" % head if head else "", DSH_UPSTREAM, dsh_dir))
     rc, br, _ = _git(dsh_dir, "rev-parse", "--abbrev-ref", "HEAD")
     if br == "HEAD":
         return "detached", "仓库处于 detached HEAD 状态,无法比对更新"
@@ -441,45 +443,180 @@ _DSH_CAUSE_MSG = {"not_dir": "DSH 目录未指定",
                   "detached": "DSH 仓库处于 detached HEAD"}
 
 
+# 上游仓库: DSH 各包 package.json 的 repository 字段与 README 都指向这里。本地"源码快照"
+# (单提交、无父、无远端)没有别的途径得知上游是谁, 写死一个缺省值, 允许调用方传 url 覆盖。
+DSH_UPSTREAM = "https://github.com/deepseek-ai/deepseek-harness.git"
+
+
+def dsh_set_upstream(dsh_dir, url=""):
+    """给**没有任何远端**的本地快照指上游。只做 git remote add, 不碰工作区/历史/分支。
+
+    已有远端时拒绝(绝不改写用户自己配的 origin)。返回 (ok, 消息)。
+    """
+    url = (url or "").strip() or DSH_UPSTREAM
+    if not dsh_dir or not os.path.isdir(dsh_dir):
+        return False, "DSH 目录不存在: %r" % (dsh_dir or "")
+    rc, remotes, _ = _git(dsh_dir, "remote")
+    if rc != 0:
+        return False, "该 DSH 目录不是 git 仓库, 无法配置远端"
+    remotes = [r for r in (remotes or "").split("\n") if r.strip()]
+    if remotes:
+        return False, "该仓库已有远端(%s), 不覆盖; 请直接点检查更新" % ", ".join(remotes)
+    # 地址形态不限(https / git@ / 本地路径 / 自建源都合法), 只挡会被 git 当成选项的 "-" 开头
+    # 与含空白/控制字符的串
+    if url.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        return False, "远端地址非法: %r" % url
+    rc, out = _run_git(dsh_dir, ["remote", "add", "origin", url], 30)
+    if rc != 0:
+        return False, "git remote add 失败: " + (out or "")[-400:]
+    return True, url
+
+
+def _dsh_is_snapshot(dsh_dir):
+    """HEAD 的历史只有一个提交(无父的根提交)= 本地源码快照, 与上游历史无关联。
+
+    这种仓库 pull --ff-only 永远不可能成功( ahead≥1 且没有共同祖先 ), 更新只能是
+    "保留快照分支 → 把当前分支对齐到上游"。
+    """
+    rc, n, _ = _git(dsh_dir, "rev-list", "--count", "HEAD")
+    return rc == 0 and (n or "").strip() == "1"
+
+
+def _git_fetch_budget(args, cwd, timeout):
+    """跑 git fetch 并封顶耗时; 超时**整组**杀掉(新会话进程组), 返回 (rc, stderr, 是否超时)。
+
+    subprocess.run(timeout=) 只杀直接子进程 git; 它下面的 git remote-https / index-pack 会变成
+    孤儿继续往 .git/objects/pack/tmp_pack_* 里写(2026-12-05 实测: 父进程死了 index-pack 还在跑),
+    既占带宽又留几十 MB 的半截包。所以开独立进程组, 超时 killpg, 再清掉本次留下的 tmp_pack。
+    """
+    p = subprocess.Popen(["git"] + list(args), cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, start_new_session=True)
+    timed_out = False
+    try:
+        _, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            p.kill()
+        try:
+            _, err = p.communicate(timeout=10)
+        except Exception:
+            err = ""
+        err = (err or "") + "\n(超过 %ds 未完成, 已中止)" % timeout
+        pack_dir = os.path.join(cwd, ".git", "objects", "pack")
+        try:
+            for f in glob.glob(os.path.join(pack_dir, "tmp_pack_*")):
+                # 只清"刚死的这组"留下的: 仍在被别的 git 进程写的(极少数)动不了就跳过
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+    return p.returncode, err or "", timed_out
+
+
+def _dsh_fetch(dsh_dir, direct_timeout=120):
+    """直连 fetch origin, 失败则镜像 fetch 到 refs/mirrors/*。返回 (ref 前缀格式串, 错误文案)。
+
+    direct_timeout: 直连预算(秒)。对齐快照那一步紧跟在检查更新之后(刚抓过), 没必要再陪直连
+    等满 120s —— 实测界面里点完"对齐到上游"又转了两分钟才出结果; 那里给 30s。
+    """
+    # 直连预算封顶 120s(2026-12-05 实测): GitHub 直连既能"首包一直挂"(低速守卫 20s 判掉),
+    # 也能"细水长流"——全量历史拉了 4 分钟还没完, 同一份历史走镜像快的时候 ~35s。低速守卫对
+    # 后者无效, 所以整体也封顶: 超时即整组杀掉转镜像。
+    rc, err, _ = _git_fetch_budget(
+        ["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=20", "fetch", "origin", "--prune"],
+        dsh_dir, direct_timeout)
+    if rc == 0:
+        return "origin/%s", ""
+    try:
+        origin = subprocess.run(["git", "remote", "get-url", "origin"], cwd=dsh_dir,
+                                capture_output=True, text=True, timeout=15).stdout.strip()
+    except Exception:
+        origin = ""
+    tried, errs = [], []
+    for candidate in _mirror_urls(origin):
+        tried.append(candidate)
+        # 首次要抓全量历史(3 万提交), 实测 35s~96s 不等; 给到 240s
+        mrc, merr, _ = _git_fetch_budget(
+            ["-c", "http.version=HTTP/1.1", "fetch", "--no-tags", candidate,
+             "+refs/heads/*:refs/mirrors/*"], dsh_dir, 240)
+        if mrc == 0:
+            return "refs/mirrors/%s", ""
+        errs.append("%s: %s" % (candidate, (merr or "").strip()[-200:]))
+    return "", "fetch 失败(直连与镜像均不可达)\n直连: %s\n镜像: %s" % (
+        (err or "").strip()[-300:], "\n  ".join(errs) or "(无镜像候选)")
+
+
+
+def _dsh_resync_snapshot(dsh_dir, log):
+    """把本地源码快照对齐到上游: 备份分支留住旧快照 → reset --hard 到上游分支头。
+
+    安全闸: 工作区必须完全干净(含未跟踪文件)。reset --hard 会**静默覆盖**同名的未跟踪
+    文件, 所以这里不替用户stash, 不干净就拒绝并说明。忽略文件(node_modules/构建产物)不动,
+    它们由随后的重建再生。
+    """
+    log = log or (lambda t: None)
+    rc, st, _ = _git(dsh_dir, "status", "--porcelain")
+    if rc != 0:
+        return False, "git status 失败, 中止(未做任何改动)"
+    dirty = [l for l in st.splitlines() if l.strip()]
+    if dirty:
+        return False, ("工作区不干净(%d 项改动/未跟踪文件), 快照对齐会覆盖它们, 已中止。\n"
+                       "请先提交或自行备份这些文件, 再点更新:\n%s" % (len(dirty), "\n".join(dirty[:8])))
+    rc, branch, _ = _git(dsh_dir, "rev-parse", "--abbrev-ref", "HEAD")
+    branch = (branch or "").strip()
+    if rc != 0 or not branch or branch == "HEAD":
+        return False, "仓库处于 detached HEAD 状态, 无法对齐快照"
+    rc, old_head, _ = _git(dsh_dir, "rev-parse", "HEAD")
+    old_head = (old_head or "").strip()
+    ref_fmt, err = _dsh_fetch(dsh_dir, direct_timeout=30)
+    if err:
+        return False, err
+    target = ""
+    for cand in (ref_fmt % branch, ref_fmt % "master"):
+        rc, h, _ = _git(dsh_dir, "rev-parse", "--verify", "--quiet", cand)
+        if rc == 0 and re.fullmatch(r"[0-9a-f]{40}", (h or "").strip()):
+            target, target_ref = h.strip(), cand
+            break
+    if not target:
+        return False, "上游没有分支 %s/master, 无法对齐" % branch
+    if target == old_head:
+        return True, "快照已与上游一致(%s), 无需改动" % target[:8]
+    bak = "launcher-snapshot-%s" % old_head[:8]
+    rc, out = _run_git(dsh_dir, ["branch", "-f", bak, old_head], 30)
+    if rc != 0:
+        return False, "创建快照备份分支失败, 中止(未做任何改动): " + (out or "")[-300:]
+    log("[更新] 旧快照已保留为分支 %s(%s)" % (bak, old_head[:8]))
+    rc, out = _run_git(dsh_dir, ["reset", "--hard", target], 600)
+    if rc != 0:
+        return False, "对齐到上游失败(备份分支 %s 仍在, 可 git reset --hard %s 找回): %s" % (
+            bak, bak, (out or "")[-400:])
+    log("[更新] %s 已对齐到上游 %s(%s)" % (branch, target[:8], target_ref))
+    return True, ("本地快照已对齐到上游 %s → %s(分支 %s);旧快照保留在分支 %s。"
+                  "源码已换, 请「🔨 重建 DSH」后再启动" % (old_head[:8], target[:8], branch, bak))
+
+
 def dsh_check_update(dsh_dir):
-    """返回 dict:branch/ahead/behind/head;失败时 error + cause + hint。"""
+    """返回 dict:branch/ahead/behind/head;失败时 error + cause + hint。
+
+    no_remote 时附 adoptable/upstream(前端据此给"一键指上游"); HEAD 是单提交快照时附
+    snapshot=True(此时 ahead 恒 ≥1, 但含义不是"用户有本地提交", 更新走对齐而非 ff-only)。
+    """
     cause, hint = dsh_git_state(dsh_dir)
     if cause:
-        return {"error": _DSH_CAUSE_MSG.get(cause, "DSH 仓库状态无法比对更新"),
-                "cause": cause, "hint": hint}
-    try:
-        fr = subprocess.run(["git", "fetch", "origin", "--prune"], cwd=dsh_dir,
-                            capture_output=True, text=True, timeout=120)
-    except Exception as ex:
-        return {"error": str(ex), "cause": "network"}
-    remote_ref = "origin/%s"
-    if fr.returncode != 0:
-        # 直连失败: 镜像 fetch 回退(比对对象改为 FETCH_HEAD)
-        try:
-            origin = subprocess.run(["git", "remote", "get-url", "origin"], cwd=dsh_dir,
-                                    capture_output=True, text=True, timeout=15).stdout.strip()
-        except Exception:
-            origin = ""
-        fetched = False
-        tried = []
-        for candidate in _mirror_urls(origin):
-            tried.append(candidate)
-            try:
-                mf = subprocess.run(["git", "-c", "http.version=HTTP/1.1", "fetch", "--no-tags",
-                                     candidate, "+refs/heads/*:refs/mirrors/*"],
-                                    cwd=dsh_dir, capture_output=True, text=True, timeout=120)
-            except Exception as ex:
-                # 与上方直连分支对称: 超时/挂死按该镜像失败处理, 不穿透到 HTTP 层
-                applog.error("[dsh_check_update] 镜像 fetch 异常 %s: %s" % (candidate, ex))
-                continue
-            if mf.returncode == 0:
-                fetched = True
-                remote_ref = "refs/mirrors/%s"
-                break
-        if not fetched:
-            return {"error": "fetch 失败(直连与镜像均不可达): " + (fr.stderr or "").strip()[-400:],
-                    "cause": "network",
-                    "hint": "origin=%s; 试过镜像: %s" % (origin or "?", ", ".join(tried) or "(无镜像候选)")}
+        out = {"error": _DSH_CAUSE_MSG.get(cause, "DSH 仓库状态无法比对更新"),
+               "cause": cause, "hint": hint}
+        if cause == "no_remote":
+            out["adoptable"] = True
+            out["upstream"] = DSH_UPSTREAM
+        return out
+    remote_ref, fetch_err = _dsh_fetch(dsh_dir)
+    if fetch_err:
+        return {"error": fetch_err, "cause": "network"}
     try:
         branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=dsh_dir,
                                 capture_output=True, text=True, timeout=15).stdout.strip()
@@ -492,7 +629,8 @@ def dsh_check_update(dsh_dir):
         ahead, behind = (cnt.split() + ["0", "0"])[:2]
         return {"branch": branch, "head": head[:8], "ahead": int(ahead), "behind": int(behind),
                 "build_baseline": _build_head_short(),
-                "compared_via": "mirror" if remote_ref != "origin/%s" else "origin"}
+                "compared_via": "mirror" if remote_ref != "origin/%s" else "origin",
+                "snapshot": _dsh_is_snapshot(dsh_dir)}
     except Exception as ex:
         return {"error": str(ex), "cause": "compare"}
 
@@ -613,6 +751,9 @@ def dsh_pull(dsh_dir, log=None):
     cause, hint = dsh_git_state(dsh_dir)
     if cause:
         return False, _DSH_CAUSE_MSG.get(cause, "DSH 仓库状态无法更新") + (("\n" + hint) if hint else "")
+    if _dsh_is_snapshot(dsh_dir):
+        # 单提交快照与上游无共同祖先, pull --ff-only 必然失败: 走"备份分支 + 对齐"
+        return _dsh_resync_snapshot(dsh_dir, log)
     rc, out = _run_git(dsh_dir, ["pull", "--ff-only"], 240)
     stashed = False
     if rc == 0:

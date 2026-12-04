@@ -10,6 +10,7 @@ import os
 import json
 import threading
 import datetime
+import shutil
 
 import schema
 
@@ -135,9 +136,19 @@ def load_config():
 
 
 def save_config(cfg):
-    """原子写: tmp + os.replace(be42658 同款),复用 _atomic_write_json。"""
+    """原子写: tmp + os.replace(be42658 同款),复用 _atomic_write_json。
+
+    写之前把**现存的那份**复制成 .bak(对齐 CS 的 File.Replace(tmp, path, path + ".bak"))。
+    2026-12-05 事故: 一次错误的整份覆盖直接落盘, 上一版没有任何副本可回滚。
+    """
     path = config_file_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    # 留底失败不拦保存: 新配置写不进去比少一份 .bak 严重得多
+    try:
+        if os.path.isfile(path):
+            shutil.copy2(path, path + ".bak")
+    except OSError:
+        pass
     _atomic_write_json(path, cfg)
     return path
 

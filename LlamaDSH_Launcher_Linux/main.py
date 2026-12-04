@@ -578,6 +578,18 @@ def api_do_update(body):
     return {"ok": ok, "msg": msg}
 
 
+def api_dsh_set_remote(body):
+    """给无远端的本地 DSH 快照指上游(配合 update/check 的 cause=no_remote + adoptable)。
+
+    body: {dir, url?}; url 缺省为上游官方仓库。已有远端时服务端拒绝, 绝不覆盖用户配置。
+    """
+    d = (body.get("dir") or "").strip().strip('"')
+    ok, msg = updates.dsh_set_upstream(d, (body.get("url") or "").strip())
+    if ok:
+        HUB.log("[更新] DSH 快照已指向上游: " + msg)
+    return {"ok": ok, "msg": msg, "error": None if ok else msg}
+
+
 def api_job(body):
     """任务模型查询: {"id":"<id>"} → {"ok","id","name","status","log","result"}。
 
@@ -1887,15 +1899,25 @@ _BODY_STR_KEYS = ("name", "dir", "target", "url", "repo", "path", "source", "ver
 _BODY_BOOL_KEYS = ("on", "visible", "active", "toggle")
 
 
-def _body_shape_error(body):
-    """POST 请求体里已知字段的类型校验; 返回错误文案或 None。"""
+# 这两个路由的 profile 是**名字**("web")而不是方案对象: 备份/恢复的是 DSH profile 目录。
+# 2026-12-05 实测: 统一按对象校验把前端自己发的 {profile:"web", zip:...} 挡成 400
+# "profile 必须是对象(当前是 str)", 恢复按钮一点就失败, 自测只验了别的路由所以没拦住。
+_PROFILE_NAME_ROUTES = ("dsh/backup", "dsh/restore")
+
+
+def _body_shape_error(body, path=""):
+    """POST 请求体里已知字段的类型校验; 返回错误文案或 None。path 用于按路由调整字段语义。"""
     if not isinstance(body, dict):
         return "请求体必须是 JSON 对象(当前是 %s)" % type(body).__name__
-    for k in _BODY_DICT_KEYS:
+    dict_keys, str_keys = _BODY_DICT_KEYS, _BODY_STR_KEYS
+    if path in _PROFILE_NAME_ROUTES:
+        dict_keys = tuple(k for k in _BODY_DICT_KEYS if k != "profile")
+        str_keys = _BODY_STR_KEYS + ("profile",)
+    for k in dict_keys:
         v = body.get(k)
         if k in body and v is not None and not isinstance(v, dict):
             return "%s 必须是对象(当前是 %s)" % (k, type(v).__name__)
-    for k in _BODY_STR_KEYS:
+    for k in str_keys:
         v = body.get(k)
         if k in body and v is not None and not isinstance(v, str):
             return "%s 必须是字符串(当前是 %s)" % (k, type(v).__name__)
@@ -1973,6 +1995,7 @@ ROUTES = {
     ("search",): api_search,
     ("update/check",): api_check_update,
     ("update/do",): api_do_update,
+    ("update/dsh_remote",): api_dsh_set_remote,
     ("job",): api_job,
     ("config/save",): api_save_config,
     ("config/load",): api_load_config,
@@ -2170,7 +2193,7 @@ class Handler(BaseHTTPRequestHandler):
         # 形状校验: 字段类型错在旧版会走到 prof.get(...)/.strip() → AttributeError → 500,
         # 并把整段 traceback 写进 error.log(排障时看着像服务自己坏了)。类型错就当类型错
         # 处理: 明确 400 说是哪个字段、发成了什么。
-        bad = _body_shape_error(body)
+        bad = _body_shape_error(body, path)
         if bad:
             return self._send(400, {"ok": False, "error": bad})
         try:

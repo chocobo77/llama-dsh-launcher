@@ -1948,11 +1948,38 @@ async function restoreDshEnv() {
 
 async function checkUpdateDsh() {
   const dir = $("inDshDir").value.trim();
-  const r = await api("update/check", { target: "dsh", dir }, 30000);
+  // 首次检查要抓全量历史: 实测 54s(直连被黑洞 → 20s 守卫 → 镜像) ~ 4 分钟+(直连细水长流,
+  // 服务端 120s 封顶后转镜像)。以前给 30s, 前端必然先弃单, 用户只看到"请求超时", 后台其实
+  // 还在查 —— 预算与服务端同量级(120s 直连 + 最多 3 个镜像 × 120s), 按钮期间置忙防重复点。
+  const btn = $("btnUpdDsh");
+  const oldTxt = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "⏳ 检查中..."; }
+  try {
+    return await _checkUpdateDshInner(dir);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = oldTxt; }
+  }
+}
+async function _checkUpdateDshInner(dir) {
+  const r = await api("update/check", { target: "dsh", dir }, 900000);
   if (r.error) {
     // "查不到" 不等于 "网络坏了": cause=not_dir/not_repo/no_remote/detached 时给出出路
     // (含该仓库的构建基线 commit), 否则用户会反复点按钮, 看起来就是功能不稳定。
     logLine("[更新] DSH 检查失败(cause=" + (r.cause || "?") + "): " + r.error);
+    if (r.cause === "no_remote" && r.adoptable) {
+      // 本地源码快照(单提交、无远端): 启动器知道上游是谁, 给一键指向而不是只报错
+      const v = await showModal({
+        title: "DSH 无法检查更新",
+        body: mEsc(r.error + "\n\n" + r.hint),
+        buttons: [{ label: "取消", value: null },
+                  { label: "指向上游并检查", cls: "primary", value: "adopt" }]
+      });
+      if (v !== "adopt") return;
+      const sr = await api("update/dsh_remote", { dir, url: r.upstream || "" });
+      if (sr.error) { showNotice(sr.error, "error"); return; }
+      logLine("[更新] " + sr.msg);
+      return checkUpdateDsh();
+    }
     if (r.hint) {
       await showModal({
         title: "DSH 无法检查更新",
@@ -1965,6 +1992,20 @@ async function checkUpdateDsh() {
     return;
   }
   if (r.behind === 0) { logLine("[更新] DSH 已是最新(branch " + r.branch + ")"); return; }
+  if (r.snapshot) {
+    // 单提交本地快照: 与上游无共同祖先, pull --ff-only 永远不成。更新=备份分支+对齐到上游
+    const v = await showModal({
+      title: "DSH 更新(本地快照)",
+      body: mEsc(`该目录是本地源码快照(${r.head}),与上游历史无关联,落后 ${r.behind} 个提交。\n\n`
+        + `将把 ${r.branch} 对齐到上游(旧快照保留为 launcher-snapshot-* 分支)。\n要求工作区完全干净;完成后需「🔨 重建 DSH」。\n\n继续?`),
+      buttons: [{ label: "取消", value: "no" }, { label: "对齐到上游", cls: "primary", value: "yes" }]
+    });
+    if (v !== "yes") return;
+    const rr = await api("update/do", { target: "dsh", dir }, 900000);
+    logLine("[更新] DSH 快照对齐: " + (rr.msg || rr.ok));
+    showNotice(rr.msg || String(rr.ok), rr.ok ? "success" : "error");
+    return;
+  }
   if (r.ahead > 0) { showNotice(`本地有 ${r.ahead} 个未推送提交,不自动更新;请先处理本地改动。`, "warn"); return; }
   const v = await showModal({
     title: "DSH 更新",
