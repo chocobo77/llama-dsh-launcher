@@ -1116,6 +1116,12 @@ def api_toolchain_install(body):
     repo_input = body.get("repo") or body.get("url") or ""
     name = (body.get("name") or "").strip()
     dir_ = (body.get("dir") or "").strip()
+    # 登记矛盾闸(层4½): fork 家族名 × 官方仓库不得登记(下载完成后才拒绝就晚了)
+    _pr_repo = ""
+    if repo_input.strip():
+        _pr_repo = toolchain.parse_repo_input(repo_input) or ""
+    if toolchain.registration_conflict(name, _pr_repo):
+        return {"error": toolchain.conflict_msg(name)}
     def job(jl):
         ok, msg = toolchain.install_variant(prof, repo_input, name, dir_, jl)
         if ok:
@@ -1152,6 +1158,10 @@ def api_toolchain_add_installed(body):
             return {"error": "仓库无法识别。填 GitHub 仓库链接或 owner/repo,例如 "
                              "https://github.com/PrismML-Eng/llama.cpp 或 PrismML-Eng/llama.cpp"}
         repo = pr
+    # 登记矛盾闸(层4½, CS LlamaLineage 同语义): 名字声明 fork 家族 + 仓库官方 =
+    # 官方预编译包会覆盖 fork 目录(prism 混装事故的原始形态)
+    if toolchain.registration_conflict(name, repo):
+        return {"error": toolchain.conflict_msg(name)}
     vs = prof.get("LlamaVariants") or []
     exist = next((x for x in vs if x.get("Name") == name), None)
     if exist is not None:
@@ -1199,6 +1209,11 @@ def api_toolchain_check_update(body):
     repo = v.get("Repo") or toolchain.DEFAULT_REPO
     dir_ = v.get("Dir") or prof.get("LlamaDir") or ""
     backend = toolchain.resolve_backend(prof)
+    # 登记矛盾闸(层4½): 名字是 fork 家族而仓库官方时, 候选会被血缘过滤全数挡光,
+    # 落进"误报网络不通"的歧路(CS 同款四处闸之一)——直接拒绝并给重登记指引
+    if toolchain.registration_conflict(active, repo):
+        HUB.log("[更新] 拒绝检查: 登记矛盾(名=%s, 仓库=%s)" % (active or "?", repo))
+        return {"error": toolchain.conflict_msg(active)}
     # 对齐自证: 检查对象=当前激活变体(名字/目录/仓库/后端), 错配在日志里一眼可见
     HUB.log("[更新] 检查变体「%s」: 目录 %s，仓库 %s，后端 %s" % (active or "?", dir_ or "(未设置)", repo, backend))
     try:
@@ -1248,6 +1263,13 @@ def api_toolchain_update(body):
     dir_ = v.get("Dir") or prof.get("LlamaDir") or ""
     if not dir_:
         return {"error": "未设置 llama.cpp 目录"}
+    # 单飞互斥(CS LlamaApplyBusy 同语义): 并发第二个更新请求在入口就拒绝, 不进任务
+    if toolchain.apply_busy():
+        return {"error": "已有 llama 更新在进行(单飞), 请等当前更新完成"}
+    # 登记矛盾闸(层4½, 与检查更新同闸): 官方包不得作为 fork 家族变体的更新源
+    if toolchain.registration_conflict(active, repo):
+        HUB.log("[更新] 拒绝更新: 登记矛盾(名=%s, 仓库=%s)" % (active or "?", repo))
+        return {"error": toolchain.conflict_msg(active)}
     # 变体目标闸(与 add_installed / apply_llama_update 同源): 内部工作目录/外部托管目录
     # 拒绝作为更新落点 —— 覆盖外部工具管理的后端即损坏, 提示切回自管变体
     foreign, why = toolchain.is_internal_or_foreign_dir(dir_)
@@ -1265,6 +1287,18 @@ def api_toolchain_update(body):
         ok, msg = updates.llama_update(dir_, HUB.log, jl, repo=repo, backend=backend)
         return {"ok": ok, "msg": msg}
     return {"job": run_job("llama-update", job)}
+
+
+def api_toolchain_scan(_body):
+    """「🔍 扫描本机」(CS LlamaScanService 同语义): 全盘找 llama-server 安装目录,
+    候选列表供弹窗勾选登记为变体。只读磁盘与进程探查; 登记走 toolchains/add_installed。"""
+    _, prof = current_profile()
+    toolchain.ensure_default_variant(prof)
+    known = [(v.get("Dir") or "") for v in (prof.get("LlamaVariants") or [])]
+    def job(jl):
+        hits = updates.scan_llama_installs(jl, known)
+        return {"ok": True, "hits": hits, "count": len(hits)}
+    return {"job": run_job("llama-scan", job)}
 
 
 def api_node_status(_):
@@ -1394,6 +1428,16 @@ def api_plugins_open_dir(body):
     except Exception as ex:
         applog.error("打开插件目录失败: %s -> %s" % (path, ex))
         return {"error": str(ex)}
+
+
+def api_toolchain_dl_state(_body):
+    """下载面板轮询(CS DlPanel 同语义): 在途下载进度快照(active/src/got/total/bps/pct)。"""
+    return {"ok": True, "dl": toolchain.dl_state()}
+
+
+def api_toolchain_dl_cancel(_body):
+    """取消在途下载: 置旗后由下一个 1s tick 中止(不换源)。空闲时 cancelled=False。"""
+    return {"ok": True, "cancelled": toolchain.dl_cancel()}
 
 
 def api_health(_):
@@ -1675,6 +1719,9 @@ ROUTES = {
     ("toolchains/variants/dir_writeback",): api_toolchain_dir_writeback,
     ("toolchains/check_update",): api_toolchain_check_update,
     ("toolchains/update",): api_toolchain_update,
+    ("toolchains/scan",): api_toolchain_scan,
+    ("toolchains/dl_state",): api_toolchain_dl_state,
+    ("toolchains/dl_cancel",): api_toolchain_dl_cancel,
     ("node/status",): api_node_status,
     ("node/install",): api_node_install,
     ("dsh/plugins/audit",): api_plugins_audit,

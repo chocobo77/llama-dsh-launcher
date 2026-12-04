@@ -117,6 +117,180 @@ def find_dsh_project(known_only=False):
     return _bfs(roots, lambda n: n == "pnpm-workspace.yaml", deadline, max_depth=4)
 
 
+# ============================================================ 扫描本机(🔍 扫描本机)
+
+# 引擎安装全量扫描(LlamaScanService 同语义): 本机所有直接含 llama-server 的目录 →
+# 命名(结构叶名上溯) → build 号探测(--version) → fork 仓库识别(.git 上级 +
+# git remote origin → owner/repo) → 候选列表供弹窗勾选登记为变体。
+# 只读磁盘与进程探查, 不改任何配置状态; 登记动作在调用方(main.api_toolchain_add_installed)。
+
+# 纯结构/构建产物的目录叶名——命名时上溯到更有意义的名字(CS GenericLeaves 同表)
+_GENERIC_LEAVES = {"bin", "build", "release", "debug", "current", "linux", "backends",
+                   "x64", "x86_64", "avx2", "avx512", "cuda", "rocm", "vulkan", "sycl",
+                   "cpu", "opencl", "hip", "tools", "dist", "output", "package", "target"}
+
+# 扫描专用的目录黑名单(在 _DIR_BLACKLIST 之上): 模型仓/启动器内部目录/外部托管目录
+# 一律不是安装候选(2026-12-04 变体污染治理: 更新器解包目录与 LM Studio 托管后端
+# 被登记成变体后可被官方包覆盖 = 损坏)
+_SCAN_BLACKLIST = _DIR_BLACKLIST | {"models", "model", "huggingface", "_llama_update",
+                                    "_quarantine", ".cache", ".lmstudio"}
+_SCAN_DEADLINE = 60
+_MAX_DEPTH_SCAN = 6
+
+
+def is_internal_or_foreign_path(path):
+    """启动器内部/外部托管目录判定(路径形态, Linux 分隔符)。"""
+    p = (path or "").replace("\\", "/").lower()
+    return ("/_llama_update/" in p or "/_quarantine/" in p or "/.lmstudio/" in p
+            or p.rstrip("/").endswith("/_llama_update") or p.rstrip("/").endswith("/_quarantine")
+            or "/.cache/llamadsh/" in p)
+
+
+def name_from_dir(dir_):
+    """安装目录 → 显示名: 取目录叶名; 叶名是纯结构名时向上走(≤3 层)取第一个有意义的。"""
+    cur = (dir_ or "").rstrip("/")
+    for _ in range(4):
+        leaf = os.path.basename(cur)
+        if leaf and leaf.lower() not in _GENERIC_LEAVES:
+            return leaf
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            break
+        cur = parent
+    return "llama.cpp"
+
+
+def detect_git_root(dir_):
+    """从安装目录向上 ≤3 层找 .git(目录或 worktree 存根文件均可)。"""
+    cur = dir_
+    for _ in range(4):
+        if not cur:
+            return None
+        if os.path.exists(os.path.join(cur, ".git")):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return None
+
+
+def detect_repo(checkout_root):
+    """git remote origin → GitHub owner/repo(检查更新可直接当 Repo 用); 非 GitHub 返回 None。"""
+    try:
+        r = subprocess.run(["git", "-C", checkout_root, "remote", "get-url", "origin"],
+                           capture_output=True, text=True, timeout=8)
+    except Exception:
+        return None
+    url = ((r.stdout or "") + (r.stderr or "")).strip()
+    m = re.search(r"github\.com[/:]([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+?)(?:\.git)?/?\s*$", url, re.IGNORECASE)
+    return m.group(1) if m else None
+
+
+def _scan_bfs_all(roots, deadline):
+    """多命中 BFS: 返回所有直接含可执行 llama-server 的目录(去重 realpath)。"""
+    import queue as _q
+    found = []
+    seen_dirs = set()
+    pq = _q.PriorityQueue()
+    for r in roots:
+        if os.path.isdir(r):
+            pq.put((0.0, 0, r))
+    while not pq.empty():
+        cost, depth, d = pq.get()
+        if depth > _MAX_DEPTH_SCAN or time.time() > deadline:
+            continue
+        if is_internal_or_foreign_path(d):
+            continue
+        try:
+            entries = os.scandir(d)
+        except OSError:
+            continue
+        with entries:
+            for e in entries:
+                p = e.path
+                try:
+                    if e.is_file(follow_symlinks=False):
+                        if e.name == "llama-server" and os.access(p, os.X_OK):
+                            real = os.path.realpath(os.path.dirname(p))
+                            if real not in seen_dirs:
+                                seen_dirs.add(real)
+                                found.append(os.path.dirname(p))
+                        continue
+                    if not e.is_dir(follow_symlinks=False):
+                        continue
+                    if e.name.startswith(".") and depth > 0:
+                        continue    # 首层允许隐藏目录(~/.local), 更深只进可见目录防 .git/.cache 大漫游
+                    if e.name.lower() in _SCAN_BLACKLIST:
+                        continue
+                    c = (depth + 2) * 1.5 + _score_dir(e.name)
+                    pq.put((c, depth + 1, p))
+                except OSError:
+                    continue
+    return found
+
+
+def scan_llama_installs(log=None, known_dirs=(), roots=None, deadline_secs=None):
+    """扫描本机组装候选(供「🔍 扫描本机」弹窗勾选登记)。
+
+    返回 hit dict 列表: {dir, name, build, repo, is_git_checkout, already_registered}。
+    build 探测(跑 --version, 每处至多 8s)与 git 探测(起进程 8s)用线程池并发压时长,
+    与 CS LlamaScanService 同口径(并发 4)。known_dirs = 已登记变体目录集合(realpath)。
+    """
+    import concurrent.futures as _cf
+    log = log or (lambda t: None)
+    home = os.path.expanduser("~")
+    # roots/deadline 可注入: selftest 用临时目录树行为级验证, 不真扫全盘
+    roots = roots if roots is not None else [home, "/opt", "/usr/local", "/media"]
+    deadline = time.time() + (deadline_secs if deadline_secs else _SCAN_DEADLINE)
+    log("[扫描] 全盘扫描 llama-server 安装(home/opt/usr/local/挂载盘, 上限 %ds)…" % _SCAN_DEADLINE)
+    dirs = _scan_bfs_all(roots, deadline)
+    # 排除启动器内部/外部托管目录(变体污染治理, CS IsInternalOrForeignDir 同语义)
+    keep = []
+    for d in dirs:
+        if is_internal_or_foreign_path(d):
+            log("[扫描] 跳过(内部/外部托管目录): " + d)
+            continue
+        keep.append(d)
+    log("[扫描] 发现 %d 处 llama-server, 探测版本与仓库(并发 4, 每处至多 8s×2)…" % len(keep))
+    known_norm = set()
+    for k in known_dirs or ():
+        try:
+            known_norm.add(os.path.realpath(k))
+        except OSError:
+            continue
+
+    def _probe(d):
+        hit = {"dir": d, "name": name_from_dir(d), "build": None,
+               "repo": "", "is_git_checkout": False,
+               "already_registered": os.path.realpath(d) in known_norm}
+        try:
+            hit["build"] = llama_local_version(d)
+        except Exception:
+            pass
+        try:
+            root = detect_git_root(d)
+            hit["is_git_checkout"] = root is not None
+            if root:
+                hit["repo"] = detect_repo(root) or ""
+        except Exception:
+            pass
+        return hit
+
+    hits = []
+    with _cf.ThreadPoolExecutor(max_workers=4) as ex:
+        hits = list(ex.map(_probe, keep))
+    hits.sort(key=lambda h: h["name"].lower())
+    summary = "、".join(
+        "%s%s%s%s%s" % (h["name"],
+                        " b%s" % h["build"] if h["build"] else "",
+                        "(git checkout%s)" % (": " + h["repo"] if h["repo"] else "") if h["is_git_checkout"] else "",
+                        "(已登记)" if h["already_registered"] else "", "")
+        for h in hits) or "(无)"
+    log("[扫描] 扫描完成: " + summary)
+    return hits
+
+
 # ============================================================ llama.cpp 更新
 
 def llama_local_version(llama_dir):

@@ -1361,10 +1361,10 @@ class Monitor:
         if not api.online:
             return "未知(API)", "#f8c96a", "#2ef5b53d"
         if api.phase == "decoding":
-            return "生成中", "#7cd7f7", "#2e7cd7f7"
+            return "生成中", "#7cd0ff", "#2e7cd7f7"
         if api.phase == "prompt_processing":
             return "Prompt 处理中", "#4ade80", "#2e34d399"
-        return "空闲", "#8e979f", "#1a8e979f"
+        return "空闲", "#8b9aa9", "#1a8e979f"
 
     def _build_snapshot(self, gpus, sysi, gen, prompt, src, ctx_used, ctx_total, vt_sum, vu_sum):
         api = self.llama.api

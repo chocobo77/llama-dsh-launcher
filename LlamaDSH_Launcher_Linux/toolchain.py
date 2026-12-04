@@ -157,7 +157,13 @@ def _prefixed_candidates(url, sticky, direct_first):
     API 族 direct_first=True: 直连实测约 2s 且**权威** —— 镜像会缓存(实测 gh-proxy 返回
     b12110 而直连已是 b12128), 同一个按钮两次给出不同版本号, 也是"时好时坏"。
     资产族 direct_first=False: 直连要 17.5s 而镜像 1.2s, 坏镜像 1~2s 就明确失败。
+    非 GitHub 域族(github.com 及 *.github.com)的 URL 恒单候选直连: 镜像只代理 GitHub
+    资产/API —— 把非 GitHub 地址(自建源/本地测试服务)套镜像前缀, 公网代理必然
+    403/404(它们访问不到访问者的 127.0.0.1), 白耗 2~20s 还把 URL 泄露给第三方代理。
     """
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if host != "github.com" and not host.endswith(".github.com"):
+        return [url]
     pref = sticky["prefix"]
     out = []
     if pref is not None:
@@ -374,6 +380,64 @@ def lineage_check(llama_dir, release, local_prefix):
             "会留下两套运行时与不配套的工具（2026-11-29 prism 事故即此形态）。如确要换来源，"
             "请用「安装新变体」装到新目录，或先清空本目录。") % (
         have.rstrip("-") or "ggml-org", want.rstrip("-") or "ggml-org", release.get("tag", ""))
+
+
+# ---- 登记矛盾闸(层4½, 与 CS LlamaLineage 同表): 变体名自己声明 fork 家族, 登记仓库却是
+# 官方 —— 防护上线前的旧登记没有血缘字段, 纯按记录推导会把官方包喂进 fork 目录
+# (prism 混装事故的原始形态, 2026-12-01 二次实证)。四处入口同闸:
+# add_installed / install / update/check / update/do。
+_KNOWN_FORK_FAMILIES = ("prism",)
+_OFFICIAL_REPO = DEFAULT_REPO
+
+
+def is_official_repo(repo):
+    """官方仓库判定(单一真源): 空/空白=默认官方, 与显式 ggml-org/llama.cpp 同口径。"""
+    r = (repo or "").strip()
+    return (not r) or r.lower() == _OFFICIAL_REPO.lower()
+
+
+def fork_family_prefix_from_name(name):
+    """从变体名/目录名推导已知 fork 家族规范前缀(带尾"-"); 非家族名 None。
+    家族词须独立成段且紧跟 -bNNNN: prism-b12232 / llama-prism-b12232 → "prism-";
+    llama.cpp-vulkan-b12110 / prismml-b12232 / suprism-b12232 → None(不误伤描述性官方名)。"""
+    n = (name or "").strip()
+    if not n:
+        return None
+    for f in _KNOWN_FORK_FAMILIES:
+        if re.match(r"^(?:llama[-.])?" + re.escape(f) + r"[-_]?b\d", n, re.IGNORECASE):
+            return f.lower() + "-"
+    return None
+
+
+def registration_conflict(name, repo):
+    """名字声明 fork 家族 + 登记仓库官方 = 登记矛盾(与 TagPrefix 取值无关都要拦)。"""
+    return fork_family_prefix_from_name(name) is not None and is_official_repo(repo)
+
+
+_CONFLICT_MSG = ("变体名「%s」声明 fork 家族(%s), 登记仓库却是官方 %s——官方预编译包会"
+                 "覆盖 fork 目录(prism 混装事故形态), 已拒绝。\n请先移除该变体再重新登记,"
+                 "仓库填 fork 自己的 GitHub 仓库(owner/repo 或链接)。")
+
+
+# ---- 更新单飞(CS ApplyLlamaUpdateAsync CAS/LlamaApplyBusy 同语义): 并发第二个
+# 更新请求直接拒绝, 而不是两条下载链同时写同一目录。
+_APPLY_LOCK = threading.Lock()
+
+
+def try_begin_apply():
+    """非阻塞拿更新单飞锁; False=已有更新在飞(调用方拒绝)。"""
+    return _APPLY_LOCK.acquire(blocking=False)
+
+
+def end_apply():
+    try:
+        _APPLY_LOCK.release()
+    except RuntimeError:
+        pass
+
+
+def apply_busy():
+    return _APPLY_LOCK.locked()
 
 
 def local_build(llama_dir):
@@ -692,6 +756,37 @@ class _DlGated(IOError):
         self.bps = bps
 
 
+class _DlCancelled(Exception):
+    """用户主动取消(区别于普通失败: 全链中止, 不换源也不走无闸重试)。"""
+
+
+# ---- 下载面板数据源(与 CS DlPanel 同语义): 单槽在途状态 + 取消事件。 ----
+# 本机单用户, 同时至多一条在途大下载; 面板 1s 轮询 dl_state(), dl_cancel() 置旗后
+# 由 _dl_one 的下一个 1s tick 中止。字段与 CS 一致: 下载中 P%（a/bMB）· 源标签 + 速度。
+_DL_LIVE = {"active": False, "src": "", "got": 0, "total": 0, "bps": 0.0,
+            "pct": None, "started": 0.0, "ended": 0.0}
+_DL_CANCEL = threading.Event()
+
+
+def _src_label(u):
+    """源标签: github.com → 「GitHub 直连」, 其余显示域名(CS SourceLabel 同口径)。"""
+    host = (urllib.parse.urlsplit(u).hostname or "").lower()
+    return "GitHub 直连" if host == "github.com" else (host or "?")
+
+
+def dl_state():
+    """在途下载进度快照(面板轮询用; 空闲时 active=False, ended=上次收摊时刻)。"""
+    return dict(_DL_LIVE)
+
+
+def dl_cancel():
+    """请求取消在途下载: 下一个 1s tick 中止(不换源)。空闲时 False, 且不插旗。"""
+    if not _DL_LIVE.get("active"):
+        return False
+    _DL_CANCEL.set()
+    return True
+
+
 def _dl_one(u, part, expected_size, expected_digest, timeout_secs, gate_enabled, floor):
     """对单个源做一次完整下载尝试(含长度/哈希校验)。
 
@@ -709,6 +804,12 @@ def _dl_one(u, part, expected_size, expected_digest, timeout_secs, gate_enabled,
         last_tick = t0
         stall_bytes = -1
         stall_since = t0
+        try:
+            clen = int(r.headers.get("Content-Length") or 0)
+        except ValueError:
+            clen = 0
+        if clen > 0 and not _DL_LIVE["total"]:
+            _DL_LIVE["total"] = clen
         while True:
             chunk = r.read(1024 * 256)
             if not chunk:
@@ -717,9 +818,16 @@ def _dl_one(u, part, expected_size, expected_digest, timeout_secs, gate_enabled,
             received += len(chunk)
             now = time.time()
             if now - last_tick >= 1.0:      # 约 1s 一次的闸门评估
+                # 下载面板(CS DlPanel 同语义): 1s tick 顺手喂进度; 取消在闸门前响应
+                elapsed = now - t0
+                avg = received / max(elapsed, 0.001)
+                _DL_LIVE["got"] = received
+                _DL_LIVE["bps"] = round(avg, 1)
+                _DL_LIVE["pct"] = (round(received * 100.0 / _DL_LIVE["total"], 1)
+                                   if _DL_LIVE["total"] > 0 else None)
+                if _DL_CANCEL.is_set():
+                    raise _DlCancelled("已取消")
                 if gate_enabled:
-                    elapsed = now - t0
-                    avg = received / max(elapsed, 0.001)
                     if elapsed >= 8.0 and avg < floor:
                         raise _DlGated("平均 %.2fMB/s 低于下限 %.2fMB/s"
                                        % (avg / 1048576.0, floor / 1048576.0), avg)
@@ -764,49 +872,72 @@ def download_asset(url, dest, expected_size=0, job_log=None, timeout_secs=1200, 
     floor = _dl_min_speed_bps()
     gate_enabled = _active_downloads <= 1 and floor > 0
     gated_off = []
-    for u in urls:
-        try:
-            if job_log:
-                job_log("下载: %s" % u)
-            _dl_one(u, part, expected_size, expected_digest, timeout_secs, gate_enabled, floor)
-            os.replace(part, dest)
-            _mark_ok(_DL_STICKY, _DL_COOLDOWN, u, url)
-            return dest
-        except _DlGated as g:
-            last = g
-            gated_off.append((u, g.bps))
-            if job_log:
-                job_log("下载被闸(%s): %s, 切换下一源" % (u.split("/")[2] if "/" in u else u, g))
+    # 下载面板(CS DlPanel 同语义): 全程喂 _DL_LIVE; 取消 = 全链中止, 收摊不换源
+    _DL_CANCEL.clear()
+    _DL_LIVE.update({"active": True, "src": "", "got": 0,
+                     "total": expected_size or 0, "bps": 0.0, "pct": None,
+                     "started": time.time(), "ended": 0.0})
+    try:
+        for u in urls:
+            _DL_LIVE["src"] = _src_label(u)
             try:
-                os.remove(part)
-            except OSError:
-                pass
-        except Exception as ex:
-            last = ex
+                if job_log:
+                    job_log("下载: %s" % u)
+                _dl_one(u, part, expected_size, expected_digest, timeout_secs, gate_enabled, floor)
+                os.replace(part, dest)
+                _mark_ok(_DL_STICKY, _DL_COOLDOWN, u, url)
+                return dest
+            except _DlGated as g:
+                last = g
+                gated_off.append((u, g.bps))
+                if job_log:
+                    job_log("下载被闸(%s): %s, 切换下一源" % (u.split("/")[2] if "/" in u else u, g))
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+            except _DlCancelled:
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+                raise
+            except Exception as ex:
+                last = ex
+                if job_log:
+                    job_log("下载失败(%s): %s" % (u.split("/")[2] if "/" in u else u, ex))
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+        # 有源是被速度闸门拦下的: 用实测最快的一源无闸门重试(校验保留)
+        if gate_enabled and gated_off:
+            best = max(gated_off, key=lambda x: x[1])[0]
             if job_log:
-                job_log("下载失败(%s): %s" % (u.split("/")[2] if "/" in u else u, ex))
+                job_log("各源速度均未达标, 改用实测最快的 %s 重试(不再做速度闸门)"
+                        % (best.split("/")[2] if "/" in best else best))
             try:
-                os.remove(part)
-            except OSError:
-                pass
-    # 有源是被速度闸门拦下的: 用实测最快的一源无闸门重试(校验保留)
-    if gate_enabled and gated_off:
-        best = max(gated_off, key=lambda x: x[1])[0]
-        if job_log:
-            job_log("各源速度均未达标, 改用实测最快的 %s 重试(不再做速度闸门)"
-                    % (best.split("/")[2] if "/" in best else best))
-        try:
-            _dl_one(best, part, expected_size, expected_digest, timeout_secs, False, 0.0)
-            os.replace(part, dest)
-            _mark_ok(_DL_STICKY, _DL_COOLDOWN, best, url)
-            return dest
-        except Exception as ex:
-            last = ex
-            try:
-                os.remove(part)
-            except OSError:
-                pass
-    raise last if last else IOError("下载失败")
+                _dl_one(best, part, expected_size, expected_digest, timeout_secs, False, 0.0)
+                os.replace(part, dest)
+                _mark_ok(_DL_STICKY, _DL_COOLDOWN, best, url)
+                return dest
+            except _DlCancelled:
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+                raise
+            except Exception as ex:
+                last = ex
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+        raise last if last else IOError("下载失败")
+    finally:
+        _DL_LIVE["active"] = False
+        _DL_LIVE["ended"] = time.time()
+        _DL_CANCEL.clear()      # 链已收摊, 取消旗不得泄漏进下一次下载
 
 
 def _disk_precheck(target_dir, need_bytes):
@@ -990,10 +1121,25 @@ def repo_has_no_releases(repo, timeout=8):
     return False
 
 
+def conflict_msg(name):
+    """登记矛盾的完整拒绝文案(给重登记指引, 与 CS 同语义)。"""
+    return _CONFLICT_MSG % (name, fork_family_prefix_from_name(name) or "?", _OFFICIAL_REPO)
+
+
 def apply_llama_update(dir_, release, job_log=None, local_prefix=None):
     """下载 → 解压 → 覆盖 → build 硬校验。返回 (ok, msg)。
-    local_prefix: 目录现有构建的 tag 前缀(变体记录, None=未记录放行)——与 release 的
-    fork_prefix 不同即换来源, 拒绝覆盖(2026-11-29 prism 混装事故层3)。"""
+    单飞互斥(CS ApplyLlamaUpdateAsync CAS 同语义): 并发第二个请求直接拒绝,
+    而不是两条下载/解压链同时写同一目录。"""
+    if not try_begin_apply():
+        return False, "已有 llama 更新在进行(单飞互斥), 请等当前更新完成再试"
+    try:
+        return _apply_llama_update_inner(dir_, release, job_log, local_prefix)
+    finally:
+        end_apply()
+
+
+def _apply_llama_update_inner(dir_, release, job_log=None, local_prefix=None):
+    """apply_llama_update 的实体(单飞锁在薄壳里)。"""
     global _active_downloads
     dir_ = os.path.abspath(dir_)
     # 变体目标闸(2026-12-03 同语义): 内部工作目录/外部托管目录拒绝作为更新落点

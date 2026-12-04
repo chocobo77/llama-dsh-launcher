@@ -102,7 +102,7 @@ const mEsc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;")
    (info 8s / success 10s / warn 18s / error 25s) —— warn/error 不是"出错了"而是
    "需要你看一眼", 停留时间必须够读完。 */
 const NOTICE_KINDS = {
-  info:    { icon: "·", cls: "",        ms: 8000 },
+  info:    { icon: "ℹ", cls: "",        ms: 10000 },   /* CS: 10/10/18/25 */
   success: { icon: "✓", cls: "success", ms: 10000 },
   warn:    { icon: "⚠", cls: "warn",    ms: 18000 },
   error:   { icon: "✕", cls: "error",   ms: 25000 },
@@ -327,7 +327,8 @@ function buildParamRow(d, container) {
   const row = document.createElement("div");
   row.className = "prow" + (d.wide ? " wide" : "");
   row.id = "pr_" + cssId(d.flag);
-  const tip = (d.tooltip || "") + (d.deprecated ? "\n⚠ 已废弃" : "");
+  /* CS RowTipText 同口径: 旗标名 + 说明(依赖覆盖处 pr_ 的 disabled 分支同样带旗标) */
+  const tip = "--" + d.flag + (d.tooltip ? "\n" + d.tooltip : "") + (d.deprecated ? "\n⚠ 已废弃" : "");
   if (d.type === "Bool") {
     const on = UI_BOOL[d.flag];
     row.innerHTML = `<span><input type="checkbox" id="pb_${cssId(d.flag)}"${on ? " checked" : ""}></span>
@@ -715,10 +716,10 @@ function renderMonitor(m) {
     setTxt("mtpVal", "—");
     setTxt("mtpSub", "启用投机解码后显示");
   }
-  drawSpark($("sparkGen"), (m.hists?.tps || [[], []])[0], (m.hists?.tps || [[], []])[1], null, "#3aa9ff", "t/s");
+  drawSpark($("sparkGen"), (m.hists?.tps || [[], []])[0], (m.hists?.tps || [[], []])[1], null, "#7cd0ff", "t/s");
   drawSpark($("sparkPf"), (m.hists?.pf || [[], []])[0], (m.hists?.pf || [[], []])[1], null, "#34d399", "t/s");
   drawSpark($("sparkCtx"), (m.hists?.ctx || [[], []])[0], (m.hists?.ctx || [[], []])[1], cu.total > 0 ? cu.total : null, "#f5b53d", "tok");
-  drawSpark($("sparkMtp") || null, [], [], null, "#3aa9ff", "");
+  drawSpark($("sparkMtp") || null, [], [], null, "#7cd0ff", "");
 
   /* ---- GPU 按卡面板 ---- */
   renderGpuPanels(gpus);
@@ -804,8 +805,8 @@ function renderPhaseCard(m) {
   setTxt("monModelName", name || "未加载模型");
   const pill = $("monPhasePill");
   setTxt("monPhaseText", m.pill?.text || "—");
-  pill.style.background = m.pill?.bg || "#1a8e979f";
-  pill.style.color = m.pill?.fg || "#8e979f";
+  pill.style.background = m.pill?.bg || "#8b9aa91a";
+  pill.style.color = m.pill?.fg || "#8b9aa9";
 
   const api = m;
   const phase = m.phase;
@@ -1060,6 +1061,19 @@ function drawTrend(svg, unit, series, stamps, yMin, yMax, legendHost) {
   const W = 320, H = 160;
   svg.innerHTML = "";
   const pad = 3;
+  // 面积渐变(CS TrendChart 同款: 垂直 alpha 0x33→0x05, 好过整块平涂)
+  const gradOf = {};
+  const defs = svgEl("defs");
+  (series || []).forEach((s, i) => {
+    if (gradOf[s.color] != null) return;
+    const gid = "grad_" + (svg.id || "t") + "_" + i;
+    const g = svgEl("linearGradient", { id: gid, x1: "0", y1: "0", x2: "0", y2: "1" });
+    g.appendChild(svgEl("stop", { offset: "0%", "stop-color": s.color, "stop-opacity": "0.2" }));
+    g.appendChild(svgEl("stop", { offset: "100%", "stop-color": s.color, "stop-opacity": "0.02" }));
+    defs.appendChild(g);
+    gradOf[s.color] = gid;
+  });
+  svg.appendChild(defs);
   const all = series.flatMap(s => s.data.filter(v => v != null));
   let top = yMax, bot = yMin;
   if (top == null || isNaN(top)) top = all.length ? Math.max(...all) : 1;
@@ -1095,12 +1109,12 @@ function drawTrend(svg, unit, series, stamps, yMin, yMax, legendHost) {
       const dArea = `M ${first[0].toFixed(2)} ${H - pad} L ` +
         sg.map(p => `${p[0].toFixed(2)} ${p[1].toFixed(2)}`).join(" L ") +
         ` L ${last[0].toFixed(2)} ${H - pad} Z`;
-      svg.appendChild(svgEl("path", { d: dArea, fill: s.color, class: "area" }));
+      svg.appendChild(svgEl("path", { d: dArea, fill: gradOf[s.color] ? "url(#" + gradOf[s.color] + ")" : s.color, class: "area" }));
     }
     if (dLine.trim()) svg.appendChild(svgEl("path", { d: dLine, stroke: s.color, class: "series" }));
   }
   if (!all.length) {
-    svg.appendChild(svgEl("line", { x1: 0, y1: H - pad, x2: W, y2: H - pad, stroke: "#2a3036", "stroke-dasharray": "3 3" }));
+    svg.appendChild(svgEl("line", { x1: 0, y1: H - pad, x2: W, y2: H - pad, stroke: "#93a7c926", "stroke-dasharray": "3 3" }));
   }
   // 底部时间标签(真实跨度) + 悬停十字线
   let windowSec = 60;
@@ -1169,17 +1183,17 @@ function renderTrends(m) {
   const H = m.hists || {};
   const pair = (k) => H[k] || [[], []];
   const cfgs = [
-    ["trendGen", "Token 生成速度", "tok/s", [["生成", "#7cd7f7", pair('tps')[0]]], pair('tps')[1], null, null],
+    ["trendGen", "Token 生成速度", "tok/s", [["生成", "#7cd0ff", pair('tps')[0]]], pair('tps')[1], null, null],
     ["trendPf", "预填充速度", "tok/s", [["预填充", "#4ade80", pair('pf')[0]]], pair('pf')[1], null, null],
     ["trendCtx", "上下文占用", "tokens", [["上下文", "#f5b53d", pair('ctx')[0]]], pair('ctx')[1], 0, (m.ctx?.total || null)],
-    ["trendMtp", "MTP 接受率", "%", [["接受率", "#7cd7f7", pair('mtp')[0]]], pair('mtp')[1], 0, 100],
-    ["trendGpuUtil", "GPU 利用率", "%", [["利用率", "#f0883e", pair('gpu_util')[0]]], pair('gpu_util')[1], 0, 100],
-    ["trendGpuMem", "GPU 显存", "GB", [["显存", "#f0883e", pair('gpu_mem')[0]]], pair('gpu_mem')[1], 0, null],
+    ["trendMtp", "MTP 接受率", "%", [["接受率", "#7cd0ff", pair('mtp')[0]]], pair('mtp')[1], 0, 100],
+    ["trendGpuUtil", "GPU 利用率", "%", [["利用率", "#f0a04e", pair('gpu_util')[0]]], pair('gpu_util')[1], 0, 100],
+    ["trendGpuMem", "GPU 显存", "GB", [["显存", "#f0a04e", pair('gpu_mem')[0]]], pair('gpu_mem')[1], 0, null],
     ["trendGpuTemp", "GPU 温度", "°C", [["温度", "#f5b53d", pair('gpu_temp')[0]]], pair('gpu_temp')[1], 0, 110],
     ["trendGpuPower", "GPU 功耗", "W", [["功耗", "#d29916", pair('gpu_power')[0]]], pair('gpu_power')[1], 0, null],
     ["trendCpu", "CPU", "%", [["CPU", "#58a6ff", pair('cpu')[0]]], pair('cpu')[1], 0, 100],
     ["trendMem", "内存", "GB", [["内存", "#58a6ff", pair('ram')[0]]], pair('ram')[1], 0, null],
-    ["trendNet", "网络", "MB/s", [["下行", "#7cd7f7", pair('net_rx')[0]], ["上行", "#4ade80", pair('net_tx')[0]]],
+    ["trendNet", "网络", "MB/s", [["下行", "#7cd0ff", pair('net_rx')[0]], ["上行", "#4ade80", pair('net_tx')[0]]],
       pair('net_rx')[1], 0, null],
   ];
   for (const [id, title, unit, series, stamps, ymin, ymax] of cfgs) {
@@ -1194,7 +1208,7 @@ function renderTrends(m) {
       for (let i = data.length - 1; i >= 0; i--) { if (data[i] != null) { v = data[i]; break; } }
       legend += `${name} ${v == null ? "—" : Math.round(v * 10) / 10 + " " + unit}  `;
     }
-    tt.innerHTML = `<span style="font-weight:700;color:#eef1f3">${mEsc(title)}</span>
+    tt.innerHTML = `<span style="font-weight:700;color:var(--bright)">${mEsc(title)}</span>
       <span><span class="tlegend">${mEsc(legend.trim())}</span> · ${mEsc(unit)}</span>`;
     drawTrend(svg, unit, series.map(([name, color, data]) => ({ name, color, data })), stamps, ymin, ymax,
       tt.querySelector(".tlegend"));
@@ -1503,9 +1517,81 @@ async function checkUpdateLlama() {
   if (v !== "yes") return;
   const j = await api("toolchains/update");
   if (j.error) { showNotice(j.error, true); return; }
-  const rr = await pollJobInto(j.job, $("nodeLog"), new Set());
-  if (rr.status === "done" && rr.result?.ok) showNotice(String(rr.result.msg).split("\n")[0]);
+  // 下载面板(CS DlPanel 同语义): 任务跑着的同时 1s 轮进度, 空闲即收
+  const dlTimer = setInterval(async () => {
+    try {
+      if (!renderDlPanel((await api("toolchains/dl_state")).dl)) clearInterval(dlTimer);
+    } catch { /* 状态查询失败不打断下载轮询 */ }
+  }, 1000);
+  try {
+    const rr = await pollJobInto(j.job, $("nodeLog"), new Set());
+    if (rr.status === "done" && rr.result?.ok) showNotice(String(rr.result.msg).split("\n")[0]);
+  } finally {
+    clearInterval(dlTimer);
+    renderDlPanel(null);
+  }
 }
+
+/* 下载面板: 标题「下载中 P%（a/bMB）· 源 …」+ 进度条 + 速度; 无在途下载时收面板 */
+function renderDlPanel(dl) {
+  const p = $("dlPanel");
+  if (!dl || !dl.active) { p.style.display = "none"; return false; }
+  p.style.display = "";
+  const tot = dl.total || 0, got = dl.got || 0;
+  const pct = dl.pct != null ? dl.pct : (tot > 0 ? got * 100 / tot : null);
+  $("dlTitle").textContent = pct != null
+    ? `下载中 ${fmtN(pct, 0)}%（${fmtN(got / 1048576, 1)}/${fmtN(tot / 1048576, 1)}MB）· 源 ${dl.src || "?"}`
+    : `下载中 ${fmtN(got / 1048576, 1)}MB · 源 ${dl.src || "?"}`;
+  $("dlFill").style.width = pct != null ? Math.min(100, pct).toFixed(1) + "%" : "0";
+  $("dlSpeed").textContent = dl.bps > 0 ? fmtN(dl.bps / 1048576, 2) + " MB/s" : "…";
+  return true;
+}
+/* 🔍 扫描本机(CS LlamaScanService 同语义): 服务端全盘找 llama-server 安装,
+   弹窗勾选 + 可改名, 逐个走 toolchains/add_installed 登记(血缘/目标闸在同端点生效) */
+async function scanLlamaInstalls() {
+  showNotice("正在全盘扫描 llama-server 安装(上限 60s), 结果出来后弹窗勾选登记…");
+  const j = await api("toolchains/scan");
+  if (j.error) { showNotice(j.error, true); return; }
+  const rr = await pollJobInto(j.job, $("nodeLog"), new Set());
+  if (rr.status !== "done" || !rr.result?.ok) return;
+  const hits = rr.result.hits || [];
+  if (!hits.length) { showNotice("扫描完成: 本机没有发现 llama-server 安装", "warn"); return; }
+  const box = document.createElement("div");
+  const rows = [];
+  for (const h of hits) {
+    const row = document.createElement("div");
+    row.className = "scanRow";
+    const info = `${h.dir}${h.build ? " · b" + h.build : ""}` +
+      `${h.is_git_checkout ? " · git checkout" + (h.repo ? ": " + h.repo : "") : ""}` +
+      `${h.already_registered ? " · 已登记" : ""}`;
+    row.innerHTML = `<input type="checkbox" ${h.already_registered ? "disabled" : ""}>
+      <input type="text" class="scanName" value="${mEsc(h.name)}">
+      <span class="scanInfo" title="${mEsc(h.dir)}">${mEsc(info)}</span>`;
+    rows.push({ hit: h, row });
+    box.appendChild(row);
+  }
+  const v = await showModal({
+    title: "扫描到 " + hits.length + " 处 llama-server 安装",
+    extra: box,
+    buttons: [{ label: "取消", value: "no" }, { label: "登记选中的变体", cls: "primary", value: "yes" }]
+  });
+  if (v !== "yes") return;
+  let added = 0; const errs = [];
+  for (const { hit, row } of rows) {
+    const cb = row.querySelector("input[type=checkbox]");
+    if (!cb.checked) continue;
+    const name = row.querySelector(".scanName").value.trim();
+    if (!name) { errs.push("(未命名): 名称不能为空"); continue; }
+    const r = await api("toolchains/add_installed",
+      { profile: collectProfile(), name, dir: hit.dir, repo: hit.repo || "" });
+    if (r.error) errs.push(name + ": " + String(r.error).split("\n")[0]);
+    else added++;
+  }
+  refreshVariants();
+  if (errs.length) showNotice(`已登记 ${added} 个; ${errs.length} 个失败:\n${errs.join("\n")}`, "warn");
+  else if (added) showNotice(`已登记 ${added} 个变体`, "success");
+}
+
 async function checkUpdateDsh() {
   const dir = $("inDshDir").value.trim();
   const r = await api("update/check", { target: "dsh", dir }, 30000);
@@ -1821,7 +1907,7 @@ function wire() {
 
 /* ===================== 维护工具: 结构化兼容性报告 ===================== */
 const CATS_ORDER = ["环境", "配置", "插件", "补丁", "链接", "豁免", "注入", "检查器"];
-const LV_ICON = { error: "✗", warn: "⚠", ok: "✓", info: "·" };
+const LV_ICON = { error: "✕", warn: "⚠", ok: "✓", info: "ℹ" };
 const LV_CLS = { error: "evt-error", warn: "evt-warn", ok: "evt-ok", info: "" };
 function compatReportDom(rep) {
   const box = document.createElement("div");
@@ -1965,6 +2051,11 @@ async function showCompatModal() {
     else showNotice("未找到 DSH 项目", true);
   };
   $("btnUpdLlama").onclick = () => checkUpdateLlama().catch(e => showNotice(e.message, true));
+  $("btnScanLlama").onclick = () => scanLlamaInstalls().catch(e => showNotice(e.message, true));
+  $("btnDlCancel").onclick = async () => {
+    const r = await api("toolchains/dl_cancel");
+    showNotice(r.cancelled ? "已请求取消下载, 服务端正在中止…" : "当前没有在途下载");
+  };
   $("btnUpdDsh").onclick = () => checkUpdateDsh().catch(e => showNotice(e.message, true));
   // 变体
   $("comboVariant").onchange = async () => {

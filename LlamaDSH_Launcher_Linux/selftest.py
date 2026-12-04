@@ -4390,13 +4390,20 @@ check("drawSpark/drawTrend 的面积必须按段闭合(跨 null 不得直连)",
       _js27.count("for (const sg of segs)") == 2
       and "dLine + `L ${last[0].toFixed(2)}" not in _js27
       and "dArea = dLine +" not in _js27, str(_js27.count("for (const sg of segs)")))
-# 27.3 参数导航标题层级契约: 组标题(accent/13px)与子组(缩进/12px)、面包屑分组着色
+# 27.3 参数导航标题层级契约: 组标题(accent/14px)与子组(缩进/13px #c9d1d9)、面包屑分组着色
+#      (字号对齐 CS 0b71221 石板阶梯: 小标题 14 / 正文 13; CS BuildParamGroups 同规格)
 _css27 = io.open("webui/style.css", encoding="utf-8").read()
-check("参数导航的组/子组标题必须有层级样式(13px accent 组标题 + 缩进 12px 子组)",
-      "font-size: 13px" in _css27 and "var(--tone-info)" in _css27
+check("参数导航的组/子组标题必须有层级样式(14px accent 组标题 + 缩进 13px 子组)",
+      ".navGrpTitle { font-size: 14px" in _css27 and "var(--tone-info)" in _css27
       and ".navGrpTitle:first-child" in _css27 and "margin-left: 12px" in _css27
+      and "font-size: 13px; color: #c9d1d9" in _css27
       and ".breadcrumb .bcGrp" in _css27 and ".breadcrumb .bcSub" in _css27,
       "style.css 层级样式缺失")
+check("通知条四级必须低饱和暗底+专属描边/图标色(CS ShowNotice 同表, Error 才暗红)",
+      "#102a1e" in _css27 and "#272114" in _css27 and "#2d1518" in _css27
+      and "#9e6a03" in _css27 and "#8b2d2d" in _css27 and "#f85149" in _css27
+      and "#d29922" in _css27 and "ms: 10000" in _js27 and "ms: 18000" in _js27
+      and "ms: 25000" in _js27, "通知条分级配色未对齐")
 check("面包屑必须按层级输出结构化 span(组名/分隔/子组/计数)",
       'class="bcGrp"' in _js27 and 'class="bcSep"' in _js27
       and 'class="bcSub"' in _js27 and 'class="bcCnt"' in _js27, "app.js 面包屑未分层")
@@ -5194,6 +5201,248 @@ _fp34 = core.fake_proc(os.getpid())
 check("§34 fake_proc: 活进程 poll()=None(仍活)", _fp34.poll() is None)
 _fp34d = core.fake_proc(2 ** 22)   # 不存在的 pid
 check("§34 fake_proc: 死 pid poll() 非 None", _fp34d.poll() is not None)
+
+# ============================================================
+# §35 下载面板(toolchain dl_state/dl_cancel + main 端点 + webui 接线; CS DlPanel 同语义)。
+# 真下载真取消: 本机 HTTP 服务器, 慢流喂字节, 断言进度字段与"取消即全链中止不换源"。
+# ============================================================
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler as _BH35
+
+class _Hnd35(_BH35):
+    mode = "finite"          # finite: 4MB 慢流一次发完; infinite: 无限慢流(供取消)
+    hits = 0
+    def do_GET(self):
+        type(self).hits += 1
+        finite = type(self).mode == "finite"
+        total = 4 * 1048576 if finite else None
+        self.send_response(200)
+        if total:
+            self.send_header("Content-Length", str(total))
+        self.end_headers()
+        chunk = b"\x35" * 131072
+        try:
+            if finite:
+                sent = 0
+                while sent < total:
+                    self.wfile.write(chunk[: min(131072, total - sent)])
+                    sent += 131072
+                    time.sleep(0.1)
+            else:
+                while True:
+                    self.wfile.write(chunk)
+                    time.sleep(0.2)
+        except Exception:
+            pass
+    def log_message(self, *a):
+        pass
+
+_srv35 = ThreadingHTTPServer(("127.0.0.1", 0), _Hnd35)
+_port35 = _srv35.server_address[1]
+threading.Thread(target=_srv35.serve_forever, daemon=True).start()
+import hashlib as _hl35
+_digest35 = "sha256:" + _hl35.sha256(b"\x35" * (4 * 1048576)).hexdigest()
+_dest35 = os.path.join(_tmp, "dl35.bin")
+_res35 = {}
+def _run35():
+    try:
+        _res35["r"] = toolchain.download_asset("http://127.0.0.1:%d/file" % _port35, _dest35,
+                                               4 * 1048576, None, 1200, _digest35)
+    except Exception as ex:
+        _res35["ex"] = ex
+toolchain._DL_CANCEL.clear()
+_t35 = threading.Thread(target=_run35)
+_t35.start()
+_seen35 = {}
+for _ in range(80):
+    _st35 = toolchain.dl_state()
+    if _st35["active"] and _st35["got"] > 0:
+        _seen35 = dict(_st35)
+        break
+    time.sleep(0.1)
+check("在途下载必须喂进度(active/got/total/pct/bps/src, CS DlPanel 同字段)",
+      bool(_seen35) and _seen35["total"] == 4 * 1048576 and (_seen35["pct"] or 0) > 0
+      and (_seen35["bps"] or 0) > 0 and _seen35["src"] == "127.0.0.1", str(_seen35))
+_t35.join(timeout=40)
+_st35 = toolchain.dl_state()
+check("下载完成后面板必须收摊(active=False 且 ended 已置)",
+      _st35["active"] is False and _st35["ended"] > 0 and _st35["pct"] == 100.0, str(_st35))
+check("下载产物落盘且通过 sha256 校验",
+      _res35.get("r") == _dest35 and os.path.getsize(_dest35) == 4 * 1048576, str(_res35.get("ex")))
+
+_Hnd35.mode = "infinite"
+_Hnd35.hits = 0
+_res35c = {}
+def _run35c():
+    try:
+        toolchain.download_asset("http://127.0.0.1:%d/file" % _port35, _dest35 + "c",
+                                 0, None, 1200, "sha256:" + "0" * 64)
+    except Exception as ex:
+        res35c_key = "ex"
+        _res35c[res35c_key] = ex
+toolchain._DL_CANCEL.clear()
+_tc35 = threading.Thread(target=_run35c)
+_tc35.start()
+for _ in range(80):
+    if toolchain.dl_state()["active"] and toolchain.dl_state()["got"] > 0:
+        break
+    time.sleep(0.1)
+_ok35c = toolchain.dl_cancel()
+_tc35.join(timeout=10)
+check("取消必须中止在途下载且不换源(只打一个源, 报'已取消')",
+      _ok35c is True and isinstance(_res35c.get("ex"), Exception)
+      and "已取消" in str(_res35c.get("ex")) and _Hnd35.hits == 1
+      and toolchain.dl_state()["active"] is False,
+      "hits=%s ex=%s" % (_Hnd35.hits, _res35c.get("ex")))
+check("空闲时取消必须如实返回 False(不得把取消旗插进下一次下载)",
+      toolchain.dl_cancel() is False and not toolchain._DL_CANCEL.is_set(), "")
+_srv35.shutdown()
+
+_r35m = main.api_toolchain_dl_state({})
+check("main 端点: toolchains/dl_state 回面板快照(ok+dl.active)",
+      _r35m.get("ok") is True and isinstance(_r35m.get("dl"), dict)
+      and _r35m["dl"].get("active") is False, str(_r35m))
+_r35mc = main.api_toolchain_dl_cancel({})
+check("main 端点: toolchains/dl_cancel 空闲时 cancelled=False",
+      _r35mc.get("ok") is True and _r35mc.get("cancelled") is False, str(_r35mc))
+_m35 = io.open("main.py", encoding="utf-8").read()
+check("两个下载面板端点必须接进 POST 分发表(无入口=白建)",
+      '"toolchains/dl_state"' in _m35 and '"toolchains/dl_cancel"' in _m35, "")
+_js35 = io.open("webui/app.js", encoding="utf-8").read()
+_i35 = io.open("webui/index.html", encoding="utf-8").read()
+check("webui 必须接下载面板(dlPanel 面板/1s 进度轮询/源标签/取消按钮)",
+      'id="dlPanel"' in _i35 and "renderDlPanel" in _js35
+      and '"toolchains/dl_state"' in _js35 and '"toolchains/dl_cancel"' in _js35
+      and "btnDlCancel" in _js35 and "下载中" in _js35, "")
+
+# ============================================================
+# §36 wiki 缺口功能同步(血缘矛盾闸四处/扫描本机/更新单飞/RowTip)。
+# 行为级: 真 fixture 目录树 + 真 handler 调用; 反向对照: 放行形态必须照常登记。
+# ============================================================
+import updates  # noqa: E402  (§24 已导入, 此处显式声明依赖)
+
+_fx36 = os.path.join(_tmp, "wiki36")
+os.makedirs(os.path.join(_fx36, "prism-b936", "bin"), exist_ok=True)
+open(os.path.join(_fx36, "prism-b936", "bin", "llama-server"), "wb").close()
+os.chmod(os.path.join(_fx36, "prism-b936", "bin", "llama-server"), 0o755)
+os.makedirs(os.path.join(_fx36, "nest36", "_llama_update", "x"), exist_ok=True)
+open(os.path.join(_fx36, "nest36", "_llama_update", "x", "llama-server"), "wb").close()
+os.chmod(os.path.join(_fx36, "nest36", "_llama_update", "x", "llama-server"), 0o755)
+os.makedirs(os.path.join(_fx36, "gitcheck36", "bin", ".git"), exist_ok=True)
+open(os.path.join(_fx36, "gitcheck36", "bin", "llama-server"), "wb").close()
+os.chmod(os.path.join(_fx36, "gitcheck36", "bin", "llama-server"), 0o755)
+os.makedirs(os.path.join(_fx36, "models", "llamacpp36", "bin"), exist_ok=True)
+open(os.path.join(_fx36, "models", "llamacpp36", "bin", "llama-server"), "wb").close()
+os.chmod(os.path.join(_fx36, "models", "llamacpp36", "bin", "llama-server"), 0o755)
+
+check("内部/外部托管目录判定(路径形态): _llama_update/_quarantine/.lmstudio/.cache/llamadsh",
+      updates.is_internal_or_foreign_path("/a/_llama_update/extracted") is True
+      and updates.is_internal_or_foreign_path("/h/u/.lmstudio/extensions/backends/b") is True
+      and updates.is_internal_or_foreign_path("/h/u/.cache/llamadsh/updates") is True
+      and updates.is_internal_or_foreign_path("/home/u/.local/opt/llama.cpp") is False, "")
+check("命名上溯: 结构叶名(bin)向上取第一个有意义的名, 普通叶名直接用",
+      updates.name_from_dir("/x/llama.cpp/build/bin") == "llama.cpp"
+      and updates.name_from_dir("/h/u/prism-b12232-sycl/bin") == "prism-b12232-sycl", "")
+
+_hits36 = updates.scan_llama_installs(None, [os.path.join(_fx36, "prism-b936", "bin")],
+                                      roots=[_fx36], deadline_secs=5)
+_by36 = {h["name"]: h for h in _hits36}
+check("扫描本机: 命中安装目录并上溯命名(bin 叶名 → prism-b936)",
+      "prism-b936" in _by36 and _by36["prism-b936"]["dir"].endswith("/bin"), str(_hits36)[:260])
+check("扫描本机: 内部目录(_llama_update)与模型目录(models)不得成为候选",
+      _hits36 and all("_llama_update" not in h["dir"] and "/models/" not in h["dir"]
+                      for h in _hits36), str(_hits36)[:260])
+check("扫描本机: git checkout 目录被标记且非 GitHub 远端时 repo 为空(登记时回官方默认)",
+      _by36.get("gitcheck36", {}).get("is_git_checkout") is True
+      and _by36.get("gitcheck36", {}).get("repo") == "", str({k: _by36[k] for k in _by36 if k == "gitcheck36"}))
+check("扫描本机: 已登记目录必须对账(already_registered)",
+      _by36.get("prism-b936", {}).get("already_registered") is True, "")
+
+_c36_cfg = main.CONFIG
+try:
+    main.CONFIG = {"CurrentProfile": "web", "Profiles": {"web": {"LlamaVariants": []}}}
+    _r36a = main.api_toolchain_add_installed({"name": "prism-b936",
+                                              "dir": os.path.join(_fx36, "prism-b936"), "repo": ""})
+    check("血缘矛盾闸①: fork 家族名 × 官方仓库(空=默认官方) → add_installed 拒绝并给重登记指引",
+          _r36a.get("ok") is not True and "prism" in (_r36a.get("error") or "")
+          and "重新登记" in (_r36a.get("error") or ""), str(_r36a)[:220])
+    _r36b = main.api_toolchain_add_installed({"name": "prism-b936",
+                                              "dir": os.path.join(_fx36, "prism-b936"),
+                                              "repo": "https://github.com/PrismML-Eng/llama.cpp"})
+    check("反向对照: fork 名 × fork 仓库 → 照常登记(不误伤)", _r36b.get("ok") is True, str(_r36b)[:200])
+    _r36c = main.api_toolchain_add_installed({"name": "llama-b12774",
+                                              "dir": os.path.join(_fx36, "prism-b936"), "repo": ""})
+    check("反向对照: 官方名 × 官方仓库 → 照常登记(不误伤描述性官方名)", _r36c.get("ok") is True, str(_r36c)[:200])
+    _r36d = main.api_toolchain_install({"name": "prism-b936", "repo": "ggml-org/llama.cpp", "dir": "/tmp/x36"})
+    check("血缘矛盾闸②: install 在请求期拒绝(不落 job)", bool(_r36d.get("error")) and "job" not in _r36d, str(_r36d)[:160])
+    main.CONFIG["Profiles"]["web"] = {"LlamaVariants": [{"Name": "prism-b936", "Repo": "", "Dir": "/tmp/no36"}],
+                                      "ActiveLlamaVariant": "prism-b936"}
+    _r36e = main.api_toolchain_check_update({})
+    check("血缘矛盾闸③: update/check 拒绝矛盾登记(不给'网络不通'误报)",
+          bool(_r36e.get("error")) and "重新登记" in _r36e["error"], str(_r36e)[:160])
+    _r36f = main.api_toolchain_update({})
+    check("血缘矛盾闸④: update/do 拒绝矛盾登记且不落 job",
+          bool(_r36f.get("error")) and "job" not in _r36f, str(_r36f)[:160])
+
+    main.CONFIG["Profiles"]["web"] = {"LlamaVariants": [{"Name": "标准 llama.cpp", "Repo": "",
+                                                         "Dir": os.path.join(_fx36, "prism-b936")}],
+                                      "ActiveLlamaVariant": "标准 llama.cpp"}
+    assert main.toolchain.try_begin_apply()
+    try:
+        _r36g = main.api_toolchain_update({})
+        check("更新单飞: 入口在飞时拒绝第二个请求(CS LlamaApplyBusy 同语义)",
+              bool(_r36g.get("error")) and "单飞" in _r36g["error"], str(_r36g)[:160])
+    finally:
+        main.toolchain.end_apply()
+    assert main.toolchain.try_begin_apply()
+    try:
+        _ok36h, _msg36h = main.toolchain.apply_llama_update("/tmp/no36", {"asset_name": "x"})
+        check("更新单飞: apply_llama_update 薄壳层拒并发(CAS 同语义)",
+              _ok36h is False and "单飞" in _msg36h, _msg36h)
+    finally:
+        main.toolchain.end_apply()
+    _ok36i, _msg36i = main.toolchain.apply_llama_update("/tmp/no36", {"asset_name": "x"})
+    check("更新单飞: 锁释放后同一调用不得再报'单飞'(反向对照)",
+          not ("单飞" in _msg36i), _msg36i)
+finally:
+    main.CONFIG = _c36_cfg
+
+_real_scan36 = updates.scan_llama_installs
+updates.scan_llama_installs = lambda log, known: [
+    {"dir": "/x36", "name": "x36", "build": 1, "repo": "", "is_git_checkout": False,
+     "already_registered": False}]
+try:
+    _r36s = main.api_toolchain_scan({})
+    _jid36 = _r36s.get("job")
+    _j36 = {}
+    for _ in range(200):
+        _j36 = main.api_job({"id": _jid36})
+        if _j36.get("status") != "running":
+            break
+        time.sleep(0.05)
+    check("toolchains/scan 端点: 任务化返回候选列表(ok/hits/count 形状齐)",
+          _j36.get("status") == "done" and (_j36.get("result") or {}).get("ok") is True
+          and isinstance((_j36.get("result") or {}).get("hits"), list)
+          and "count" in (_j36.get("result") or {}), str(_j36)[:240])
+finally:
+    updates.scan_llama_installs = _real_scan36
+
+_m36 = io.open("main.py", encoding="utf-8").read()
+check("toolchains/scan 必须接进 POST 分发表(无入口=白建)", '"toolchains/scan"' in _m36, "")
+_js36 = io.open("webui/app.js", encoding="utf-8").read()
+_i36 = io.open("webui/index.html", encoding="utf-8").read()
+check("webui 必须有 🔍扫描本机入口与勾选登记链(btnScanLlama/scanRow/add_installed)",
+      "btnScanLlama" in _i36 and "scanLlamaInstalls" in _js36
+      and '"toolchains/scan"' in _js36 and "scanRow" in _js36 and "scanName" in _js36, "")
+check("参数行 RowTip 必须带旗标名(CS RowTipText 同口径: --flag\\n说明)",
+      '"--" + d.flag' in _js36, "")
+_c36a = toolchain._asset_candidates("http://127.0.0.1:1/f.bin")
+_c36b = toolchain._asset_candidates("https://github.com/ggml-org/llama.cpp/releases/download/b1/x.zip")
+_c36c = toolchain._asset_candidates("https://api.github.com/repos/a/b/releases/latest")
+check("候选链: 非 GitHub 域族(本地/自建源)恒单候选直连, GitHub 资产与 API 照常带镜像",
+      _c36a == ["http://127.0.0.1:1/f.bin"]
+      and len(_c36b) > 1 and all("github.com" in u for u in _c36b)
+      and len(_c36c) > 1 and all("api.github.com" in u for u in _c36c),
+      str(_c36a) + " / " + str(len(_c36b)) + " / " + str(len(_c36c)))
 
 shutil.rmtree(_SELFTEST_HOME, ignore_errors=True)
 shutil.rmtree(_tmp, ignore_errors=True)

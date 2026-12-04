@@ -69,8 +69,15 @@
             <select id="comboVariant" class="fill"></select>
             <button id="btnAddVariant">＋ 安装新变体</button>
             <button id="btnAddInstalled" title="把磁盘上已手动安装的 llama.cpp 目录(含 llama-server.exe)登记为版本：选目录 → 命名 → 可选填检查更新用的 GitHub 仓库(fork 版填自己的仓库,官方构建留默认)。">＋ 添加已安装</button>
+            <button id="btnScanLlama" title="全盘扫描本机的 llama-server 安装(home/opt/usr/local/挂载盘, 上限 60s), 勾选登记为变体; 启动器内部目录与外部托管目录(LM Studio 等)自动排除">🔍 扫描本机</button>
             <button id="btnRemoveVariant">移除</button>
             <button id="btnUpdLlama" title="按激活变体的仓库与目录+后端查更新;git checkout(fork 自建)目录不适用预编译覆盖,会被拒绝">🔄 检查更新</button>
+          </div>
+          <div class="dlPanel" id="dlPanel" style="display:none">
+            <div class="dlrow"><span id="dlTitle">下载中…</span>
+              <span id="dlSpeed">…</span>
+              <button id="btnDlCancel" class="pmbtn">⏹ 取消下载</button></div>
+            <div class="dlbar"><div class="dlfill" id="dlFill"></div></div>
           </div>
           <div class="frow"><span class="flbl">llama 后端</span>
             <select id="comboBackend">
@@ -192,8 +199,8 @@
         <div class="monScroll" id="monitorRoot">
           <div class="mcard stripCard">
             <div class="strip">
-              <div class="scell"><div class="sdot" style="background:#f0883e"></div><div class="slbl">显卡利用率</div><div class="sval" id="stripGpu">—</div></div>
-              <div class="scell"><div class="sdot" style="background:#58a6ff"></div><div class="slbl">显存占用</div><div class="sval" id="stripMem">—</div></div>
+              <div class="scell"><div class="sdot" style="background:var(--orange)"></div><div class="slbl">显卡利用率</div><div class="sval" id="stripGpu">—</div></div>
+              <div class="scell"><div class="sdot" style="background:var(--accent)"></div><div class="slbl">显存占用</div><div class="sval" id="stripMem">—</div></div>
               <div class="scell"><div class="sdot" style="background:#ff7b72"></div><div class="slbl">最高温度</div><div class="sval" id="stripTemp">—</div></div>
               <div class="scell"><div class="sdot" style="background:#d2a8ff"></div><div class="slbl">总功耗</div><div class="sval" id="stripPower">—</div></div>
             </div>
@@ -201,7 +208,7 @@
           <div class="metricRow">
             <div class="mcard metricCard">
               <div class="mhead"><span>生成速度</span><span class="mbadge" id="genSub"></span></div>
-              <div class="mval" style="color:#7cd7f7"><span id="genVal">—</span><span class="munit">tok/s</span></div>
+              <div class="mval" style="color:#7cd0ff"><span id="genVal">—</span><span class="munit">tok/s</span></div>
               <div class="mbar"><div class="mbarfill" id="genBar"></div></div>
               <div class="mscale"><span>0</span><span id="genMax" style="text-align:right">—</span></div>
               <svg class="spark" id="sparkGen" viewBox="0 0 100 32" preserveAspectRatio="none"></svg>
@@ -241,7 +248,7 @@
           <div class="phaseGrid">
             <div class="mcard phaseCard">
               <div class="mhead">
-                <span style="font-size:14px;font-weight:700;color:#eef1f3">推理状态</span>
+                <span style="font-size:14px;font-weight:700;color:var(--bright)">推理状态</span>
                 <span class="pillBadge" id="monModelName">未加载模型</span>
               </div>
               <div class="phasePillRow"><span class="phasePill" id="monPhasePill"><span id="monPhaseText">llama 离线</span></span><span class="tiny" id="monStale" style="margin-left:8px;align-self:center"></span></div>
@@ -254,7 +261,7 @@
               <div class="phaseFoot"><span id="monPhaseLabel">—</span><span id="monPhaseDetail"></span></div>
             </div>
             <div class="mcard eventCard">
-              <div class="mhead"><span style="font-size:14px;font-weight:700;color:#eef1f3">事件流</span><span class="mbadge" id="monEventCount">0 / 200</span></div>
+              <div class="mhead"><span style="font-size:14px;font-weight:700;color:var(--bright)">事件流</span><span class="mbadge" id="monEventCount">0 / 200</span></div>
               <div class="eventFeed" id="monEventFeed"></div>
             </div>
           </div>
@@ -274,7 +281,7 @@
                 <div>
                   <div class="memStack"><div class="memUsedPart" id="memStackUsed"></div></div>
                   <div class="memLegend"><span class="lgdot" style="background:#34d399"></span><span id="memLegendUsed">已用 —</span>
-                    <span class="lgdot" style="background:#1d2226;margin-left:8px"></span><span id="memLegendAvail">可用 —</span></div>
+                    <span class="lgdot" style="background:var(--track);margin-left:8px"></span><span id="memLegendAvail">可用 —</span></div>
                 </div>
               </div>
             </div>
