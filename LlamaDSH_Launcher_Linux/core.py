@@ -151,6 +151,7 @@ class LogHub:
         self.boot = time.strftime("%Y%m%d%H%M%S") + "-" + str(os.getpid())
         self.dsh_boot_log = ""      # DshRunner 启动 DSH 时写入; 空 → 折叠行不带"全文见"
         self._last_line = ""
+        self._last_err = None       # error_ex 上一次写出的整组行, 按组去重(见 error_ex)
         self._dsh_hidden = 0
 
     def _emit(self, text, level="INFO"):
@@ -169,6 +170,7 @@ class LogHub:
         if text == self._last_line and not text.startswith(self._DEDUP_EXEMPT):
             return
         self._last_line = text
+        self._last_err = None       # 期间夹了别的行, 下一组错误即使同文也要重新写出
         ts = time.strftime("%H:%M:%S")
         if text.startswith("[dsh] ") and is_dsh_noise(text[len("[dsh] "):]):
             self._dsh_hidden += 1
@@ -190,10 +192,17 @@ class LogHub:
     def error_ex(self, ex, ctx):
         applog.error_ex(ex, ctx)
         import traceback
-        tb = traceback.format_exc().splitlines()[:3]
-        self.log("%s: %s: %s" % (ctx, type(ex).__name__, ex), "ERROR")
-        for ln in tb:
-            self.log("    " + ln, "ERROR")
+        head = "%s: %s: %s" % (ctx, type(ex).__name__, ex)
+        # 按**整组**去重: 逐行去重时最后一行永远是堆栈行, 标题行永远比不上, 同一异常连报
+        # N 次就实打实堆 N 组(每组 4 行), 2000 条的环被一个刷屏异常挤爆, 真正的启动失败原因被冲走。
+        group = [head] + ["    " + ln for ln in traceback.format_exc().splitlines()[:3]]
+        if group == self._last_err:
+            return
+        self._last_err = group
+        self.log(head, "ERROR")
+        for ln in group[1:]:
+            self.log(ln, "ERROR")
+        self._last_err = group       # log() 会顺手清掉它, 写完再立回来
 
     def since(self, after, max_items=400):
         """游标之后的条目, 元素是 (seq, level, text);返回 (条目, 新游标)。"""

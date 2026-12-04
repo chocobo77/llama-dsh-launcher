@@ -58,4 +58,4 @@ def reset_if_sudo() -> bool:
         # exec 失败(没有 sudo / 被 sudoers 拒 / 用户不存在)不能让启动器凭空消失
         print("⚠ 切换到用户 %s 失败(%s): 保持当前身份继续" % (user, ex))
         return False
-    # execvp 成功时进程已被替换(不会再返回), 失败走 except 返回 False——此处不可达, 不再伪装成契约值
+    return True     # execvp 成功时进程已被替换(不会再返回); 万一真的返回了, 按契约如实报告"已 exec"

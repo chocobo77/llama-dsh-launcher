@@ -4652,7 +4652,12 @@ _h29f = core.LogHub()
 for _i29 in range(50):
     _h29f.error_ex(RuntimeError("同一个哨兵错误"), "重复刷屏哨兵")
 _n29 = len([t for (_s, _l, t) in _h29f.since(0)[0] if "重复刷屏哨兵" in t])
-check("同一异常连报 50 次时环形缓冲不得全额堆同一份(去重必须生效)", _n29 < 50, "ring 里有 %d 条" % _n29)
+check("同一异常连报 50 次时环形缓冲不得全额堆同一份(按整组去重必须生效)", _n29 < 10, "ring 里有 %d 条" % _n29)
+# 反向对照: 去重不得吞掉"新发生的同一异常"——中间夹了别的行之后, 再报必须重新写出。
+_h29f.log("中间夹一行别的日志, 组去重应就此失效")
+_h29f.error_ex(RuntimeError("同一个哨兵错误"), "重复刷屏哨兵")
+_n29b = len([t for (_s, _l, t) in _h29f.since(0)[0] if "重复刷屏哨兵" in t])
+check("夹了别的行之后同一异常再报必须重新写出(组去重不得吞掉新发生)", _n29b == 2, "ring 里有 %d 条" % _n29b)
 
 # 29.8 llama.cpp 后端选择(与 Windows 侧「Llama 后端」下拉共用方案字段 LlamaBackend)。
 #      status 必须给出 backend/backend_auto/backend_choice 三件套; 自动探测要进程内缓存,
@@ -4774,8 +4779,11 @@ _c30_old_cfg = main.CONFIG
 try:
     main.CONFIG = {"CurrentProfile": "web", "Profiles": {"web": {"DshDir": "/saved"}}}
     _c30_wb = main._resolve_profile({"profile": {"X": 1}})
-    check("_resolve_profile 传 profile 对象 → 写回当前方案并返回它",
-          _c30_wb == {"X": 1} and main.CONFIG["Profiles"]["web"] == {"X": 1}, str(main.CONFIG))
+    # 2026-11-11 review 起口径是**合并**而非整体替换: 调用方常只带部分字段, 整体替换会把
+    # 已存方案的其余参数抹掉并被转换回调永久写进 config.json。断言照现行契约改。
+    check("_resolve_profile 传 profile 对象 → 合并进当前方案(部分字段不得抹掉已存参数)",
+          _c30_wb == {"DshDir": "/saved", "X": 1}
+          and main.CONFIG["Profiles"]["web"] == {"DshDir": "/saved", "X": 1}, str(main.CONFIG))
     main.CONFIG = {"CurrentProfile": "web", "Profiles": {"web": {"DshDir": "/saved"}}}
     _c30_np = main._resolve_profile({})
     check("_resolve_profile 不带 profile → 返回已存方案且不覆盖",
