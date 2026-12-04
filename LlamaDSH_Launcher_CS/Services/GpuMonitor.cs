@@ -1250,11 +1250,16 @@ public class GpuMonitor
 	private static string? FindGpuTempExe()
 	{
 		string baseDirectory = AppDomain.CurrentDomain.BaseDirectory;
-		List<string> list = new List<string>
+		List<string> list = new List<string>();
+		// 单文件发布改默认内存内打包(NETSDK1244 移除 IncludeAllContentForSelfExtract)后,
+		// Content 不再进 bundle——gputemp.exe 改走 EmbeddedResource, 首启解到 %LOCALAPPDATA% 缓存
+		string? embedded = ExtractEmbeddedGputemp();
+		if (embedded != null)
 		{
-			Path.Combine(baseDirectory, "gputemp.exe"),
-			Path.Combine(baseDirectory, "gputemp", "gputemp.exe")
-		};
+			list.Add(embedded);
+		}
+		list.Add(Path.Combine(baseDirectory, "gputemp.exe"));
+		list.Add(Path.Combine(baseDirectory, "gputemp", "gputemp.exe"));
 		try
 		{
 			DirectoryInfo directoryInfo = new DirectoryInfo(baseDirectory);
@@ -1284,5 +1289,47 @@ public class GpuMonitor
 			}
 		}
 		return null;
+	}
+
+	/// <summary>从内嵌资源解出 gputemp.exe 到 %LOCALAPPDATA%\LlamaDSH_Launcher\gputemp\。
+	/// 字节长度变了才覆写（版本更新）；解出/读资源失败一律返回 null，调用方回落盘上候选路径。
+	/// 无内嵌资源（未跑封包、纯 dev 构建）也返回 null。</summary>
+	private static string? ExtractEmbeddedGputemp()
+	{
+		try
+		{
+			System.Reflection.Assembly asm = typeof(GpuMonitor).Assembly;
+			string? resName = asm.GetManifestResourceNames()
+				.FirstOrDefault((string n) => n.EndsWith("gputemp.exe", StringComparison.OrdinalIgnoreCase));
+			if (resName == null)
+			{
+				return null;
+			}
+			string dir = Path.Combine(
+				Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+				"LlamaDSH_Launcher", "gputemp");
+			Directory.CreateDirectory(dir);
+			string path = Path.Combine(dir, "gputemp.exe");
+			using (System.IO.Stream src = asm.GetManifestResourceStream(resName)!)
+			{
+				bool needWrite = !File.Exists(path) || new FileInfo(path).Length != src.Length;
+				if (needWrite)
+				{
+					string tmp = path + ".tmp";
+					using (FileStream dst = File.Create(tmp))
+					{
+						src.CopyTo(dst);
+					}
+					File.Move(tmp, path, overwrite: true);
+					AppLog.WriteInfo("已解出内嵌 gputemp.exe: " + path + "（" + new FileInfo(path).Length + " 字节）");
+				}
+			}
+			return File.Exists(path) ? path : null;
+		}
+		catch (Exception ex)
+		{
+			AppLog.WriteError("解出内嵌 gputemp.exe 失败: " + ex.Message);
+			return null;
+		}
 	}
 }

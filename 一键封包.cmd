@@ -193,7 +193,7 @@ echo [4/8] 构建 gputemp 并发布单文件主程序 (dotnet publish)...
 call :log "4/8 gputemp publish 开始"
 set "GPUBIN=%ROOT%gputemp\bin\Release\net8.0-windows\win-x64\publish\gputemp.exe"
 >>"%RUNLOG%" echo [%date% %time%] 现场: CSProj=%CSProj% PUBDIR=%PUBDIR% OUTDIR=%PKOUT%
-dotnet publish "%ROOT%gputemp\gputemp.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:IncludeAllContentForSelfExtract=true -v q -nologo
+dotnet publish "%ROOT%gputemp\gputemp.csproj" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -v q -nologo
 if errorlevel 1 goto :fail
 >>"%RUNLOG%" echo [%date% %time%] gputemp publish 后 PUBDIR:
 dir /b "%ROOT%gputemp\bin\Release\net8.0-windows\win-x64\publish" >>"%RUNLOG%" 2>nul
@@ -222,7 +222,7 @@ if exist "%PUBDIR%" (
         goto :fail
     )
 )
-dotnet publish "%CSProj%" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:IncludeAllContentForSelfExtract=true -v q -nologo
+dotnet publish "%CSProj%" -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -v q -nologo
 if errorlevel 1 goto :fail
 if not exist "%PUBDIR%\LlamaDSH_Launcher.exe" (
     echo   [错误] 发布产物缺失: %PUBDIR%\LlamaDSH_Launcher.exe

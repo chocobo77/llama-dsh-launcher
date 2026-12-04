@@ -164,17 +164,31 @@ public partial class App : System.Windows.Application
         }
         _mutex = mutex;
 
-        // 全局未捕获异常兜底（B4）：写入 crash.log，避免后台线程静默崩溃无痕
+        // 全局未捕获异常兜底（B4）：写入 crash.log，避免后台线程静默崩溃无痕。
+        // 12-04 事故：测试模型把系统内存打到耗尽 → WPF 渲染线程连续 OOM → 每个异常都弹一个
+        // 模态框，5+ 个弹窗堆把 UI 线程堵死，「停止」点了没反应。节流：60s 内只弹一个。
+        long lastDialog = 0;
         DispatcherUnhandledException += (_, ev) =>
         {
             AppLog.WriteCrash($"Dispatcher 未处理异常: {ev.Exception}");
-            try
+            // OOM 紧急自救：强制全量 GC 回收托管内存（运行日志缓冲等），缓解系统提交压力，
+            // 往往能让 WPF 渲染线程缓过来继续跑，而不是一路 OOM 到底
+            if (ev.Exception is OutOfMemoryException)
             {
-                MessageBoxW(IntPtr.Zero,
-                    $"程序发生未处理异常：\n{ev.Exception.Message}\n\n崩溃日志已写入：\n{Path.Combine(AppLog.LogDir, "crash.log")}",
-                    "LlamaDSH Launcher - 异常", 0x10);
+                try { GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true); } catch { }
             }
-            catch { }
+            long now = Environment.TickCount64;
+            long prev = System.Threading.Interlocked.Read(ref lastDialog);
+            if (now - prev > 60_000 && System.Threading.Interlocked.CompareExchange(ref lastDialog, now, prev) == prev)
+            {
+                try
+                {
+                    MessageBoxW(IntPtr.Zero,
+                        $"程序发生未处理异常：\n{ev.Exception.Message}\n\n同类异常已合并记录（详情见 crash.log）。\n崩溃日志已写入：\n{Path.Combine(AppLog.LogDir, "crash.log")}",
+                        "LlamaDSH Launcher - 异常", 0x10);
+                }
+                catch { }
+            }
             ev.Handled = true; // 已记录，不再让 WPF 弹出原始崩溃框
         };
         AppDomain.CurrentDomain.UnhandledException += (_, ev) =>
