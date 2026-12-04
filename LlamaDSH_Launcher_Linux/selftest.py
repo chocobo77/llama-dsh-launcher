@@ -3630,7 +3630,7 @@ check("对照: 预算窗口结束后同一候选链必须恢复正常(不得把�
 #      (活体实测点一次 llama 检查更新, 页面只留下 "signal timed out" 这四个字)。
 _app24 = io.open(os.path.join(APP, "webui", "app.js"), encoding="utf-8").read()
 check("检查更新两个入口的前端超时必须与服务端预算同量级(不是默认 12s)",
-      'api("toolchains/check_update", {}, 30000)' in _app24
+      'api("toolchains/check_update", { name }, 30000)' in _app24
       # DSH 侧 2026-12-05 起为 900s: 首次要抓全量历史(直连 120s 封顶 + 最多 3 个镜像 × 240s)
       and 'api("update/check", { target: "dsh", dir }, 900000)' in _app24,
       str([l.strip() for l in _app24.splitlines() if "30000" in l][:2]))
@@ -4516,10 +4516,11 @@ check("一键修复必须真做: 失效链接被重连到 DSH 安装实体, 陈�
 _compat.profile_dir, _compat.dsh_home = _real_pdir27, _real_dh27
 
 # 27.5 插件管理器表格化(用户反馈"乱糟糟"): 表格结构 + 五个动作按钮语义保留
-check("插件管理器必须是表格(插件/版本/状态/说明/操作, 吸顶表头), 动作按钮语义不丢",
-      'class="pmTable"' in _js27 and "<th>插件</th>" in _js27 and "<th>操作</th>" in _js27
-      and all(x in _js27 for x in ('mk("激活"', 'mk("停用并锁定"', 'mk("启用并解锁"',
-                                   'mk("升级"', 'mk("豁免本版"', 'mk("卸载"', 'mk("打开目录"')),
+check("插件管理器同构 CS PluginManagerWindow: 表格(插件/版本/状态/依赖声明/peer 问题) + 作用于选中行的八个操作",
+      'class="pmTable"' in _js27 and "<th>插件</th><th>版本</th><th>状态</th><th>依赖声明</th><th>peer 问题</th>" in _js27
+      and all(('id="%s"' % x) in _js27 for x in ("pmRefresh", "pmActivate", "pmToggle", "pmUpgrade", "pmExempt",
+                                                 "pmUninstall", "pmOpenDir", "pmInstall"))
+      and "<th>操作</th>" not in _js27,
       "app.js 插件管理表格/按钮缺失")
 
 # 28.1 DSH 接管身份判定(与 C# 侧 DshIdentity 同三层): 端口被占不是身份证据, 而 cmdline
@@ -5499,9 +5500,9 @@ _m36 = io.open("main.py", encoding="utf-8").read()
 check("toolchains/scan 必须接进 POST 分发表(无入口=白建)", '"toolchains/scan"' in _m36, "")
 _js36 = io.open("webui/app.js", encoding="utf-8").read()
 _i36 = io.open("webui/index.html", encoding="utf-8").read()
-check("webui 必须有 🔍扫描本机入口与勾选登记链(btnScanLlama/scanRow/add_installed)",
-      "btnScanLlama" in _i36 and "scanLlamaInstalls" in _js36
-      and '"toolchains/scan"' in _js36 and "scanRow" in _js36 and "scanName" in _js36, "")
+check("webui 必须有 🔍扫描本机入口与勾选登记链(入口在管理弹窗 mgrScan / scanRow / variants/add_installed)",
+      'id="mgrScan"' in _js36 and "scanRow" in _js36 and 'api("toolchains/variants/add_installed"' in _js36,
+      "")
 check("参数行 RowTip 必须带旗标名(CS RowTipText 同口径: --flag\\n说明)",
       '"--" + d.flag' in _js36, "")
 _c36a = toolchain._asset_candidates("http://127.0.0.1:1/f.bin")
@@ -5775,6 +5776,143 @@ check("抓取超时: 按预算及时返回并标记超时, stderr 说明已中�
 check("抓取超时: 整组杀掉(不留 index-pack 式孤儿子进程), 并清掉半截 tmp_pack_*",
       not _orphan39 and not os.path.exists(os.path.join(_fw39, ".git", "objects", "pack", "tmp_pack_fake39")),
       str(_orphan39))
+
+# 40. 变体/版本管理重做(2026-12-05 用户四条反馈: 自动检索与扫描重复 / 扫到的版本不进下拉 /
+#     更新是否真按每个变体 / 运行环境页按钮乱换行)。对齐 CS LlamaManagerWindow。
+_app40 = io.open(os.path.join("webui", "app.js"), encoding="utf-8").read()
+_idx40 = io.open(os.path.join("webui", "index.html"), encoding="utf-8").read()
+_css40 = io.open(os.path.join("webui", "style.css"), encoding="utf-8").read()
+_calls40 = set(_re.findall(r'api\("([A-Za-z0-9_/]+)"', _app40))
+_known40 = set(k[0] for k in main.ROUTES) | set(main.GET_ROUTES)
+_unknown40 = sorted(_calls40 - _known40)
+check("webui 里每个 api(\"路径\") 字面量都必须是已注册路由(事故: toolchains/add_installed 少了 variants/ → unknown api, 扫到的版本一个都登记不上)",
+      len(_calls40) > 30 and not _unknown40, str(_unknown40))
+check("反向对照: 同一判定能认出那条写错的路径(证明上面不是恒真)",
+      "toolchains/add_installed" not in _known40 and "toolchains/variants/add_installed" in _known40, "")
+# 页面元素契约: JS 里 $("x") 引用的每个 id 都必须存在(静态 index.html 或 JS 模板里动态建的)。
+# nodeLog 从运行环境页移走后若还有残留引用, 就是 "$(...) is null" 式的运行期崩溃。
+_ids_js40 = set(_re.findall(r'\$\("([A-Za-z0-9_]+)"', _app40))
+_ids_have40 = set(_re.findall(r'id="([A-Za-z0-9_]+)"', _idx40)) | set(_re.findall(r'id="([A-Za-z0-9_]+)"', _app40))
+_dyn40 = set(i for i in _ids_js40 if i.endswith("_") or i == "sec")   # 动态前缀: $("pv_" + …) / $("sec" + …)
+_missing40 = sorted(_ids_js40 - _ids_have40 - _dyn40)
+check("app.js 引用的每个元素 id 都存在(静态或动态创建)", not _missing40, str(_missing40))
+check("运行环境页对齐 CS: 主页只留「🗂 管理引擎版本」入口, 安装/添加/扫描/移除不再挤在主页一行",
+      'id="btnManageLlama"' in _idx40 and 'id="btnScanLlama"' not in _idx40
+      and 'id="btnAddVariant"' not in _idx40 and 'id="btnRemoveVariant"' not in _idx40
+      and 'id="btnAddInstalled"' not in _idx40 and "async function llamaManager" in _app40, "")
+for _b40 in ("mgrInstall", "mgrAdd", "mgrScan", "mgrUpd", "mgrActive", "mgrRemove", "mgrRefresh"):
+    check("管理弹窗按钮齐全(CS LlamaManagerWindow 六个操作 + 刷新): " + _b40, ('id="%s"' % _b40) in _app40, "")
+check("管理弹窗: 检查更新/设为当前/移除都作用于**选中的那一行**(不是激活变体)",
+      "checkUpdateLlama(selName)" in _app40 and 'api("toolchains/variants/switch", { name: v.name })' in _app40
+      and 'api("toolchains/variants/remove", { name: v.name })' in _app40
+      and 'api("toolchains/update", { name })' in _app40
+      and 'api("toolchains/check_update", { name }, 30000)' in _app40, "")
+check("主页「🔄 检查更新」(llama) 点名下拉框里的当前版本, 且未安装/共用目录时不弹更新框",
+      'api("toolchains/update", { name })' in _app40 and "r.shared_with" in _app40 and "r.installed" in _app40, "")
+check("更新确认框写明后端来源(按目录里已装的 / 按显卡手选)与落盘目录",
+      'r.backend_source === "detected" ? "按目录里已装的"' in _app40 and "将下载并整目录覆盖到:" in _app40, "")
+check("任务日志有落点: 引擎管理弹窗开时写弹窗日志框, 否则进「运行日志」(运行环境页不再放日志框)",
+      "_jobLogEl" in _app40 and 'id="mgrLog"' in _app40 and "nodeLog" not in _idx40 and "nodeLog" not in _app40, "")
+check("运行环境页样式: 卡片 + 110px 标签列 + 按钮行固定从标签列右侧起排(不再回退到卡片最左)",
+      ".envCard {" in _css40 and ".elbl { flex: none; width: 110px; min-width: 110px;" in _css40
+      and ".ebtns { margin: 0 8px 0 110px; display: flex; flex-wrap: wrap;" in _css40
+      and ".envBtn { height: 30px; min-width: 92px;" in _css40, "")
+
+# ---- 后端探测(已装目录里实际装的是什么) ----
+_fx40 = os.path.join(_tmp, "fx40")
+for _sub40, _libs40 in (("rocm", ["libggml-hip.so", "libggml-cpu.so"]), ("vk", ["libggml-vulkan.so.0"]),
+                        ("both", ["libggml-vulkan.so", "libggml-hip.so"]),
+                        ("cpu", ["libggml-cpu-alderlake.so"]), ("empty", [])):
+    _d40 = os.path.join(_fx40, _sub40)
+    os.makedirs(_d40, exist_ok=True)
+    open(os.path.join(_d40, "llama-server"), "wb").close()
+    os.chmod(os.path.join(_d40, "llama-server"), 0o755)
+    for _l40 in _libs40:
+        open(os.path.join(_d40, _l40), "wb").close()
+os.makedirs(os.path.join(_fx40, "cuda_bin", "build", "bin"), exist_ok=True)
+open(os.path.join(_fx40, "cuda_bin", "build", "bin", "llama-server"), "wb").close()
+os.chmod(os.path.join(_fx40, "cuda_bin", "build", "bin", "llama-server"), 0o755)
+open(os.path.join(_fx40, "cuda_bin", "build", "bin", "libggml-cuda.so"), "wb").close()
+_det40 = {k: toolchain.detect_backend(os.path.join(_fx40, k)) for k in ("rocm", "vk", "both", "cuda_bin", "cpu", "empty")}
+check("后端探测: libggml-hip→rocm / libggml-vulkan→vulkan / 二进制在 build/bin 时看它旁边的库(cuda)",
+      _det40["rocm"] == "rocm" and _det40["vk"] == "vulkan" and _det40["cuda_bin"] == "cuda", str(_det40))
+check("后端探测: 同时带 HIP 与 Vulkan 时同 CS 顺序取 ROCm; 纯 CPU 构建/空目录探测不到('')",
+      _det40["both"] == "rocm" and _det40["cpu"] == "" and _det40["empty"] == "", str(_det40))
+_ub40, _ubs40 = toolchain.update_backend(os.path.join(_fx40, "rocm"), {"LlamaBackend": "vulkan"})
+_ub40b, _ubs40b = toolchain.update_backend(os.path.join(_fx40, "empty"), {"LlamaBackend": "vulkan"})
+check("更新已装目录: 目录里是 ROCm 就用 ROCm 包(手选 vulkan 也不改), 探测不到才回落手选/显卡",
+      _ub40 == "rocm" and _ubs40 == "detected" and _ub40b == "vulkan" and _ubs40b == "resolved",
+      str((_ub40, _ubs40, _ub40b, _ubs40b)))
+_ex40 = os.path.join(_fx40, "rocm", "llama-server")
+_lbs40 = []
+_real_run40 = toolchain.subprocess.run
+toolchain.subprocess.run = lambda *a, **k: (_lbs40.append(a) or type("R", (), {"stdout": "", "stderr": "build 11960"})())
+try:
+    toolchain._ver_cache.pop(os.path.realpath(_ex40), None)
+    _r040 = toolchain.local_build(_ex40); _r140 = toolchain.local_build(_ex40); _r240 = toolchain.local_build(_ex40)
+finally:
+    toolchain.subprocess.run = _real_run40
+    toolchain._ver_cache.pop(os.path.realpath(_ex40), None)
+check("build 号探测有缓存: 同一个没变过的 llama-server 只真跑一次 --version(变体面板每次刷新都要)",
+      len(_lbs40) == 1 and _r140 == 11960, str(_lbs40))
+
+# ---- 检查更新/更新: 按点名的变体, 不是激活变体 ----
+_prof40 = {"LlamaVariants": [{"Name": "甲-ROCm", "Repo": "ggml-org/llama.cpp", "Dir": os.path.join(_fx40, "rocm")},
+                             {"Name": "乙-Vulkan", "Repo": "ggml-org/llama.cpp", "Dir": os.path.join(_fx40, "vk")},
+                             {"Name": "丙-共用", "Repo": "ggml-org/llama.cpp", "Dir": os.path.join(_fx40, "vk")}],
+           "ActiveLlamaVariant": "甲-ROCm", "LlamaBackend": ""}
+_saved_tc40 = {n: getattr(toolchain, n) for n in
+               ("fetch_latest_llama_release", "local_build", "inside_git_checkout", "is_internal_or_foreign_dir")}
+_saved_lu40 = updates.llama_update
+_fetch40, _apply40 = [], []
+_cfg40 = main.CONFIG
+_cur40 = main.current_profile
+try:
+    main.CONFIG = {"CurrentProfile": "t40", "Profiles": {"t40": _prof40}}
+    main.current_profile = lambda: ("t40", _prof40)
+    toolchain.fetch_latest_llama_release = lambda repo, backend, jl, *a, **k: (_fetch40.append((repo, backend)) or
+                                                                               {"build": 13000, "tag": "b13000", "asset_name": "a-%s.tar.gz" % backend, "size": 1})
+    toolchain.local_build = lambda d: 11960
+    toolchain.inside_git_checkout = lambda d, *a, **k: False
+    toolchain.is_internal_or_foreign_dir = lambda d: (False, "")
+    updates.llama_update = lambda d, log, jl, repo=None, backend=None: (_apply40.append((d, repo, backend)) or (True, "ok"))
+    _v40, _n40, _e40 = main._pick_variant({"name": "乙-Vulkan"})
+    check("点名变体: 传 name 就按名字选(与激活变体无关), 没传取激活的, 名字不存在如实报错",
+          _n40 == "乙-Vulkan" and _v40 is _prof40["LlamaVariants"][1]
+          and main._pick_variant({})[1] == "甲-ROCm"
+          and main._pick_variant({"name": "不存在"})[2].startswith("变体不存在"), str((_n40, _e40)))
+    _r40 = main.api_toolchain_check_update({"name": "乙-Vulkan"})
+    check("检查更新(点名乙): 查的是乙的目录, 后端按乙目录里实际装的 vulkan, 不是激活甲的 rocm",
+          _fetch40 == [("ggml-org/llama.cpp", "vulkan")] and _r40.get("variant") == "乙-Vulkan"
+          and _r40.get("dir") == os.path.join(_fx40, "vk") and _r40.get("backend") == "vulkan"
+          and _r40.get("backend_source") == "detected", str(_r40)[:300])
+    _r40b = main.api_toolchain_check_update({"name": "丙-共用"})
+    check("共用目录: 检查结果点名同目录的其它变体(前端据此不弹更新框)",
+          _r40b.get("shared_with") == ["乙-Vulkan"] and _r40b.get("dir") == os.path.join(_fx40, "vk"), str(_r40b)[:200])
+    _j40 = main.api_toolchain_update({"name": "丙-共用"})
+    check("共用目录闸: 更新被拒且不落任务(更新丙=连乙一起改), 文案指明与谁共用",
+          bool(_j40.get("error")) and "job" not in _j40 and "乙-Vulkan" in _j40["error"] and "管理引擎版本" in _j40["error"],
+          str(_j40)[:200])
+    _prof40["LlamaVariants"] = _prof40["LlamaVariants"][:2]      # 撤掉共用登记, 乙才可更新
+    _j40b = main.api_toolchain_update({"name": "乙-Vulkan"})
+    _jid40 = _j40b.get("job")
+    for _ in range(100):
+        if _jid40 in main.JOBS and main.JOBS[_jid40]["status"] != "running":
+            break
+        time.sleep(0.05)
+    check("更新(点名乙): 真正下发的目标是乙的目录 + 乙目录里已装的 vulkan 包(不是激活甲的 rocm 目录)",
+          bool(_jid40) and _apply40 == [(os.path.join(_fx40, "vk"), "ggml-org/llama.cpp", "vulkan")]
+          and main.JOBS[_jid40]["status"] == "done" and (main.JOBS[_jid40]["result"] or {}).get("variant") == "乙-Vulkan",
+          str(_apply40))
+    _r40c = main.api_toolchain_check_update({"name": "甲-ROCm"})
+    check("反向对照: 点名甲(ROCm 目录)查到的后端是 rocm —— 同一仓库不同目录各按各的",
+          _r40c.get("backend") == "rocm" and _r40c.get("shared_with") == [], str(_r40c)[:200])
+finally:
+    main.CONFIG = _cfg40
+    main.current_profile = _cur40
+    for _n40x, _f40x in _saved_tc40.items():
+        setattr(toolchain, _n40x, _f40x)
+    updates.llama_update = _saved_lu40
 
 shutil.rmtree(_SELFTEST_HOME, ignore_errors=True)
 shutil.rmtree(_tmp, ignore_errors=True)

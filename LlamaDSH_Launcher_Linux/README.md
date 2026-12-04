@@ -244,6 +244,19 @@ curl -s -H "X-Auth: $TOK" http://127.0.0.1:8788/api/job?id=1   # 任务模型轮
 | 变体全部显示"未安装" / 方案列表为空 | 自测把真实配置覆盖成夹具(事故, 见下) | 配置已重建; 自测的配置/状态落点整体重定向到临时家目录 + 字节级断言 |
 | (预防) 配置被整份覆盖后无副本可回滚 | 保存前不留上一版 | `state.save_config` 写前留 `.bak`(对齐 CS `File.Replace(tmp, path, path + ".bak")`) |
 
+### 2026-12-05(二) 版本管理与运行环境页: 对齐 CS `LlamaManagerWindow` / `PluginManagerWindow`
+
+| 反馈 | 真因 | 处理 |
+|---|---|---|
+| 扫描到的版本不进「变体」下拉 | 前端调的是 `toolchains/add_installed`, 服务端路由是 `toolchains/variants/add_installed` → 一律 `unknown api`, 一个都登记不上 | 路由修正; 登记后按服务端现状对齐客户端的变体表(`syncVariantFields`); 自测新增"app.js 里每个 `api(\"路径\")` 都必须是已注册路由" |
+| 自动检索与扫描本机看着重复、按钮挤成一团 | Linux 把安装/添加/扫描/更新/移除全塞在主页一行; CS 这些都在独立的「🗂 管理引擎版本」窗口里, 主页只有版本下拉 | 新增管理弹窗(CS `LlamaManagerWindow` 同构): 表格 + 安装新变体/添加已安装/扫描本机/检查更新/设为当前/移除 + 下载面板 + 日志, 双击行 = 设为当前 |
+| 更新是否真的按每个变体 | 旧实现只认**激活**变体; 且后端取"显卡自动"(AMD → vulkan), 本机 ROCm 安装一点更新就会被 Vulkan 包覆盖 | 检查/更新按**点名的变体**(`name`); 后端以目录里实际装的为准(`detect_backend`: `libggml-hip` → rocm …), 探测不到才回落; 同一目录被多个版本登记时拒绝更新并点名 |
+| 运行环境页按钮随窗宽换行还顶到最左 | `.frow` 的 `flex-wrap` | 逐卡对齐 CS `SecPath`: 卡片 + 110px 标签列 + 按钮行固定从标签列右侧起排(等高 30 / 最小宽 92), 窄窗只在缩进内换行 |
+| 插件管理形态 | 每行一串小按钮 + 说明列 | 同构 CS `PluginManagerWindow`: 插件/版本/状态/依赖声明/peer 问题 + 作用于选中行的八个操作, 操作后原地刷新 |
+| 重建 DSH 完不完成都不启动 | 调的是 `dsh/rebuild`(不启动), 提示却写会重启 | 同 CS: 调 `dsh/rebuild_and_start`, 重建后自动启动 |
+
+**仍为 Windows 独有**: ArcInt 引擎变体(`EngineKind=arcint`, Intel Arc + WSL2 启动模板)、🖥 桌面壳(Tauri)启动方式与 `ComboDshFront`、`ChkMinimizeToTray`(托盘行为保持 Linux 原设计)。
+
 ## 与 Windows 版的有意差异
 
 | Windows | Linux |

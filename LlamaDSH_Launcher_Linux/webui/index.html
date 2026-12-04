@@ -21,8 +21,8 @@
       </div>
     </div>
     <div class="card profbar">
-      <span class="lbl">方案</span>
-      <select id="comboProfile" class="fill"></select>
+      <div class="cardRow"><span class="lbl">方案</span>
+        <select id="comboProfile" class="fill"></select></div>
       <div class="btnrow">
         <button id="btnProfSave">💾 保存方案</button>
         <button id="btnProfRename">✏️ 重命名</button>
@@ -37,98 +37,128 @@
     </div>
     <div class="tabbody">
       <!-- ───── 运行环境 ───── -->
+      <!-- ───── 运行环境(逐卡对齐 CS MainWindow.xaml 的 SecPath: 卡片 + 110px 标签列 + 缩进按钮行) ───── -->
       <div id="secPath" class="sec">
         <div class="secscroll">
-          <div class="grpTitle">📄 模型文件</div>
-          <div class="frow"><span class="flbl">主模型</span>
-            <input type="text" id="inModel" class="fill mono wrap" placeholder="GGUF 文件 / 分片第一片 / 目录(自动解析)">
-            <button data-br="inModel" data-mode="model">浏览…</button>
-            <button data-br="inModel" data-mode="dir">📁 目录</button>
-          </div>
-          <div class="frow"><span class="flbl">草稿模型 MTP</span>
-            <input type="text" id="inMtp" class="fill mono wrap">
-            <button data-br="inMtp" data-mode="file">浏览…</button>
-          </div>
-          <div class="frow"><span class="flbl">mmproj 投影</span>
-            <input type="text" id="inMmproj" class="fill mono wrap">
-            <button data-br="inMmproj" data-mode="file">浏览…</button>
-          </div>
-          <div class="frow"><span class="flbl">mmproj URL</span>
-            <input type="text" id="inMmprojUrl" class="fill mono wrap">
-          </div>
-          <div class="frow"><span class="flbl"></span>
-            <label><input type="checkbox" id="chkNoMmprojOffload"> mmproj 强制CPU (--no-mmproj-offload)</label>
-          </div>
-          <div class="grpTitle">📁 程序目录</div>
-          <div class="frow"><span class="flbl">llama.cpp 目录</span>
-            <input type="text" id="inLlamaDir" class="fill mono wrap" placeholder="含 llama-server 的目录">
-            <button data-br="inLlamaDir" data-mode="dir">浏览…</button>
-            <button id="btnSearchLlama" title="自动检索 llama-server">🔍 自动检索</button>
-          </div>
-          <div class="frow"><span class="flbl">变体</span>
-            <select id="comboVariant" class="fill"></select>
-            <button id="btnAddVariant">＋ 安装新变体</button>
-            <button id="btnAddInstalled" title="把磁盘上已手动安装的 llama.cpp 目录(含 llama-server.exe)登记为版本：选目录 → 命名 → 可选填检查更新用的 GitHub 仓库(fork 版填自己的仓库,官方构建留默认)。">＋ 添加已安装</button>
-            <button id="btnScanLlama" title="全盘扫描本机的 llama-server 安装(home/opt/usr/local/挂载盘, 上限 60s), 勾选登记为变体; 启动器内部目录与外部托管目录(LM Studio 等)自动排除">🔍 扫描本机</button>
-            <button id="btnRemoveVariant">移除</button>
-            <button id="btnUpdLlama" title="按激活变体的仓库与目录+后端查更新;git checkout(fork 自建)目录不适用预编译覆盖,会被拒绝">🔄 检查更新</button>
-          </div>
-          <div class="dlPanel" id="dlPanel" style="display:none">
-            <div class="dlrow"><span id="dlTitle">下载中…</span>
-              <span id="dlSpeed">…</span>
-              <button id="btnDlCancel" class="pmbtn">⏹ 取消下载</button></div>
-            <div class="dlbar"><div class="dlfill" id="dlFill"></div></div>
-          </div>
-          <div class="frow"><span class="flbl">llama 后端</span>
-            <select id="comboBackend">
-              <option value="">自动(按显卡挑)</option>
-              <option value="vulkan">Vulkan(RADV,零依赖)</option>
-              <option value="rocm">ROCm(HIP,RDNA3 更快)</option>
-              <option value="cuda">CUDA(NVIDIA)</option>
-              <option value="sycl">SYCL(Intel)</option>
-            </select>
-            <span class="tiny" id="backendHint"></span>
-          </div>
-          <div class="frow"><span class="flbl">DSH 目录</span>
-            <input type="text" id="inDshDir" class="fill mono wrap" placeholder="deepseek-harness 仓库根">
-            <button data-br="inDshDir" data-mode="dir">浏览…</button>
-            <button id="btnSearchDsh">🔍 自动检索</button>
-            <button id="btnUpdDsh" title="检查上游更新(git fetch; 本地快照则对齐到上游)">🔄 检查更新</button>
-          </div>
-          <div class="grpTitle lanHead">🌐 局域网共享 (Llama API)
-            <button id="btnLanShare" class="lanBtn" title="监听 0.0.0.0 供局域网访问(重启 Llama 生效);务必同时设 API 密钥。">🌐 共享到局域网</button>
-          </div>
-          <div class="frow"><span class="flbl">API 密钥: <span class="tiny">（留空 = 无认证）</span></span>
-            <input type="text" id="inLanApiKey" class="fill mono wrap" title="局域网共享时必设,否则同网段可无认证调用。">
-          </div>
-          <div class="lanHint" id="lblLanHint"></div>
-          <div class="grpTitle">⚙️ DSH 选项</div>
-          <div class="frow"><span class="flbl"></span>
-            <select id="comboDshMode" style="min-width:280px">
-              <option value="0">编译版 (node lib/bin.js,优先)</option>
-              <option value="1">一键部署 (npx --yes @deepseek-ai/dsh web)</option>
-            </select>
-            <label style="margin-left:auto" title="sudo -n 静默提权(通常无需勾选)">
-              <input type="checkbox" id="chkDshAdmin"> 以管理员身份启动</label>
-          </div>
-          <div class="frow"><span class="flbl">维护工具</span>
-            <button id="btnCompat">🔧 兼容性检查/修复</button>
-            <button id="btnPlugins">🧩 插件智能检测</button>
-            <button id="btnPluginMgr">🗂 插件管理</button>
-            <button id="btnDshBackupCfg" title="插件环境整体打包为 zip(含插件文件本体),可在其它电脑离线恢复。">📦 备份插件环境</button>
-            <button id="btnDshRestoreCfg" title="从 zip 恢复(叠加:同名覆盖、独有保留);需先停止 DSH。">📥 恢复插件环境</button>
-          </div>
-          <div class="grpTitle">🔧 Node 环境</div>
-          <div class="nodecard">
-            <div class="nline" id="lblNodeStatus">node: 检测中…</div>
-            <div class="nline" id="lblPnpmStatus">pnpm: 检测中…</div>
-            <div class="nline" id="lblLatestStatus">最新 v24: —</div>
-            <div class="btnrow">
-              <button id="btnInstallNodeEnv">📦 一键安装/更新 Node + pnpm</button>
-              <button id="btnRefreshNodeEnv">🔄 刷新状态</button>
-              <button id="btnCopyNodeDiag">📋 复制诊断</button>
+          <!-- ── 📄 模型文件 ── -->
+          <div class="envCard">
+            <div class="envTitle" title="选择 GGUF 模型文件；分片模型自动取第一片">📄 模型文件</div>
+            <div class="erow"><label class="elbl" for="inModel">主模型路径:</label>
+              <input type="text" id="inModel" class="mono wrap" title="gguf 文件 / 分片第一片 / 模型目录均可；safetensors 需先转 GGUF。" placeholder="GGUF 文件 / 分片第一片 / 目录(自动解析)">
             </div>
-            <textarea id="nodeLog" readonly spellcheck="false" placeholder="安装/检测日志"></textarea>
+            <div class="ebtns">
+              <button class="envBtn" data-br="inModel" data-mode="model">浏览...</button>
+              <button class="envBtn" data-br="inModel" data-mode="dir" title="选目录：自动用分片第一片或目录中唯一的 gguf。">📁 目录</button>
+            </div>
+            <div class="erow"><label class="elbl" for="inMtp">草稿模型 (MTP):</label>
+              <input type="text" id="inMtp" class="mono wrap">
+              <button class="envBtn" data-br="inMtp" data-mode="file">浏览...</button>
+            </div>
+            <div class="erow"><label class="elbl" for="inMmproj">mmproj 路径:</label>
+              <input type="text" id="inMmproj" class="mono wrap" title="视觉模型 gguf，须与主模型同仓库匹配；留空=纯文本。">
+              <button class="envBtn" data-br="inMmproj" data-mode="file">浏览...</button>
+            </div>
+            <div class="erow"><label class="elbl" for="inMmprojUrl">mmproj URL:</label>
+              <input type="text" id="inMmprojUrl" class="mono wrap" title="本地留空时的远程 mmproj 地址；建议直接用本地文件。">
+            </div>
+            <div class="erow last"><span class="elbl"></span>
+              <label title="mmproj 不进显存，图像处理变慢；显存不足时勾。"><input type="checkbox" id="chkNoMmprojOffload"> mmproj 强制CPU (--no-mmproj-offload)</label>
+            </div>
+          </div>
+
+          <!-- ── 📁 程序目录 ── -->
+          <div class="envCard">
+            <div class="envTitle" title="llama.cpp 引擎与 DeepSeek Harness 的安装位置">📁 程序目录</div>
+            <div class="erow"><label class="elbl" for="inLlamaDir">Llama 程序目录:</label>
+              <input type="text" id="inLlamaDir" class="mono wrap" placeholder="含 llama-server 的目录">
+            </div>
+            <div class="ebtns">
+              <button class="envBtn" data-br="inLlamaDir" data-mode="dir">浏览...</button>
+              <button id="btnSearchLlama" class="envBtn" title="自动检索当前变体引擎的 serve 程序(llama-server)所在目录, 填进上面的目录框">🔍 自动检索</button>
+              <button id="btnUpdLlama" class="envBtn" title="下载最新预编译包覆盖更新当前版本（不碰模型；需先停止引擎）。git checkout 目录会被拒绝，fork 请自行重建。">🔄 检查更新</button>
+            </div>
+            <div class="erow"><label class="elbl" for="comboVariant">Llama 版本:</label>
+              <select id="comboVariant" class="fill" title="引擎版本(变体)。切换即切换上方程序目录; 检查更新按该版本的仓库进行"></select>
+            </div>
+            <div class="ehint" id="lblEngineHint" title="当前变体的推理引擎。">引擎: llama.cpp（llama-server）—— 检查更新按变体仓库与后端下载预编译包</div>
+            <div class="ebtns">
+              <button id="btnManageLlama" class="envBtn" title="版本管理：安装/添加/扫描/更新/切换/移除，带下载进度与取消。">🗂 管理引擎版本</button>
+            </div>
+            <div class="erow"><label class="elbl" for="comboBackend">Llama 后端:</label>
+              <select id="comboBackend" class="w280" title="自动按显卡厂商选包（NVIDIA=CUDA/Intel=SYCL/AMD=Vulkan），也可指定。只影响下载哪个包。">
+                <option value="">自动（按显卡检测）</option>
+                <option value="vulkan">Vulkan</option>
+                <option value="rocm">ROCm</option>
+                <option value="cuda">CUDA</option>
+                <option value="sycl">SYCL</option>
+              </select>
+            </div>
+            <div class="ehint" id="backendHint" title="实际用于检查更新/安装变体的预编译后端"></div>
+            <div class="erow"><label class="elbl" for="inDshDir">DSH 项目目录:</label>
+              <input type="text" id="inDshDir" class="mono wrap" placeholder="deepseek-harness 仓库根">
+            </div>
+            <div class="ebtns last">
+              <button class="envBtn" data-br="inDshDir" data-mode="dir">浏览...</button>
+              <button id="btnSearchDsh" class="envBtn" title="自动检索 DSH 项目目录（deepseek-harness）">🔍 自动检索</button>
+              <button id="btnUpdDsh" class="envBtn" title="检查上游更新(git fetch; 本地快照则对齐到上游)">🔄 检查更新</button>
+            </div>
+            <!-- 下载面板(CS DlPanel): 平时在这里, 「管理引擎版本」打开期间挪进弹窗 -->
+            <div id="dlPanelHome">
+              <div class="dlPanel" id="dlPanel" style="display:none">
+                <div class="dlrow"><span id="dlTitle">下载中…</span>
+                  <span id="dlSpeed">…</span>
+                  <button id="btnDlCancel" class="envBtn" style="min-width:80px;width:80px">⏹ 取消</button></div>
+                <div class="dlbar"><div class="dlfill" id="dlFill"></div></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- ── 🌐 局域网共享 ── -->
+          <div class="envCard">
+            <div class="envHead">
+              <div class="envTitle">🌐 局域网共享 (Llama API)</div>
+              <button id="btnLanShare" class="lanBtn" title="监听 0.0.0.0 供局域网访问（重启 Llama 生效）；务必同时设 API 密钥。">🌐 共享到局域网</button>
+            </div>
+            <div class="erow"><span class="elbl elblX"><b>API 密钥:</b> <span class="weak">（留空 = 无认证）</span></span>
+              <input type="text" id="inLanApiKey" class="mono wrap" title="局域网共享时必设，否则同网段可无认证调用。">
+            </div>
+            <div class="ehint flush last" id="lblLanHint"></div>
+          </div>
+
+          <!-- ── ⚙️ DSH 选项 ── -->
+          <div class="envCard">
+            <div class="envTitle">⚙️ DSH 选项</div>
+            <div class="erow"><label class="elbl" for="comboDshMode">启动模式:</label>
+              <select id="comboDshMode" class="w280">
+                <option value="0">编译版 (node lib/bin.js，优先)</option>
+                <option value="1">一键部署 (npx --yes @deepseek-ai/dsh web)</option>
+              </select>
+            </div>
+            <div class="erow"><span class="elbl"></span>
+              <label title="提权启动（可读游戏进程内存）；需重启 DSH 生效。Linux 下通常无需勾选。"><input type="checkbox" id="chkDshAdmin"> 以管理员身份启动</label>
+            </div>
+            <div class="erow top last"><label class="elbl">维护工具:</label>
+              <div class="ebtns inline">
+                <button id="btnCompat" class="envBtn" title="检查插件兼容性/补丁/链接失效，可一键修复（自动备份）。">🔧 兼容性检查/修复</button>
+                <button id="btnPlugins" class="envBtn" title="检测插件停用/禁用/依赖/链接问题；只读，修复自动备份。">🧩 插件智能检测/修复</button>
+                <button id="btnPluginMgr" class="envBtn" title="插件列表：停用并锁定/升级/豁免/卸载。">🗂 插件管理</button>
+                <button id="btnDshBackupCfg" class="envBtn" title="插件环境整体打包为 zip（含插件文件本体），可在其它电脑离线恢复。">📦 备份插件环境</button>
+                <button id="btnDshRestoreCfg" class="envBtn" title="从 zip 恢复（叠加：同名覆盖、独有保留）；需先停止 DSH。">📥 恢复插件环境</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- ── 🔧 Node 环境 ── -->
+          <div class="envCard last">
+            <div class="envTitle">🔧 Node 环境</div>
+            <div class="nline" id="lblNodeStatus">正在检测 Node 环境...</div>
+            <div class="nline" id="lblPnpmStatus"></div>
+            <div class="nline sub" id="lblLatestStatus"></div>
+            <div class="ebtns last">
+              <button id="btnInstallNodeEnv" class="envBtn" title="安装 Node 24 + pnpm；日志见「运行日志」。">📦 一键安装/更新 Node + pnpm</button>
+              <button id="btnRefreshNodeEnv" class="envBtn" title="重新检测 node/pnpm 版本与最新 v24.x 版本号">🔄 刷新状态</button>
+              <button id="btnCopyNodeDiag" class="envBtn" title="复制环境信息与最近错误/崩溃日志到剪贴板，便于排查或反馈">📋 复制诊断</button>
+            </div>
           </div>
         </div>
       </div>
@@ -193,8 +223,8 @@
           </div>
           <div class="statusrow"><span id="lblDshStatus" class="status st-stop">● 已停止</span></div>
           <div class="btnrow">
-            <button id="btnRebuildDsh" class="sz122">🔨 重建 DSH</button>
             <button id="btnOpenDsh" class="sz122" title="打开 DSH Web 界面(http://127.0.0.1:3080)。常驻可用;host 未运行时浏览器会显示无法连接。">🌐 打开 Web</button>
+            <button id="btnRebuildDsh" class="sz122" title="pnpm clean + 全量重建；运行中会先停，完成后自动启动。">🔨 重建 DSH</button>
           </div>
         </div>
       </div>
@@ -251,6 +281,7 @@
                 </svg>
                 <div class="gaugeCenter"><div class="gval" id="mtpVal">—</div><div class="gsub">acceptance</div></div>
               </div>
+              <svg class="spark" id="sparkMtp" viewBox="0 0 100 32" preserveAspectRatio="none"></svg>
               <div class="mfoot" id="mtpSub">启用投机解码后显示</div>
             </div>
           </div>

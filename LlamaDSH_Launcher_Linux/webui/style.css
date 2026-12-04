@@ -26,7 +26,8 @@ html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text);
   font: 13.5px/1.55 "Segoe UI", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; }
 #app { display: grid; grid-template-columns: 0.73fr 1fr; gap: 8px; padding: 8px; height: 100vh; }
 .col { min-width: 0; display: flex; flex-direction: column; gap: 8px; min-height: 0; }
-@media (max-width: 1100px) { #app { grid-template-columns: 1fr; height: auto; } }
+/* 同 CS 的 MinWidth=1000: 1000 及以上保持左右两栏, 更窄(浏览器窗口)才上下堆叠 */
+@media (max-width: 999px) { #app { grid-template-columns: 1fr; height: auto; } }
 
 button, select, input[type=text], input[type=number], textarea {
   background: var(--box); color: var(--text); border: 1px solid #313d4a;
@@ -74,27 +75,79 @@ button.smallClear { width: 26px; padding: 2px 0; font-size: 11px; }
   border-radius: 0 0 8px 8px; display: flex; overflow: hidden; }
 .sec { flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 10px 8px; }
 .secscroll { flex: 1; overflow-y: auto; overflow-x: hidden; padding-right: 4px; }
-.grpTitle { font-weight: 700; font-size: 13.5px; color: var(--text); margin: 12px 0 6px; }
-.grpTitle:first-child { margin-top: 0; }
 .frow { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; flex-wrap: wrap; }
 .flbl { color: var(--text); white-space: nowrap; width: 110px; min-width: 110px; }
 input.wrap, .wrap { text-wrap: wrap; }
 
-/* Node 环境卡 */
-.nodecard { background: var(--box); border: 1px solid var(--border); border-radius: 6px;
-  padding: 8px 10px; }
-.nline { font-family: Consolas, monospace; font-size: 12px; color: var(--text); margin: 1px 0; }
-#nodeLog { width: 100%; min-height: 60px; max-height: 130px; resize: vertical;
-  font-size: 12px; margin-top: 6px; color: var(--text); }
+/* ---------- 运行环境页(逐卡对齐 CS MainWindow.xaml SecPath) ----------
+   卡片 = CS Border(#10161d); 行 = CS DockPanel(Label 宽 110 + 填满的输入框);
+   按钮行 = CS WrapPanel Margin="110,0,0,8": 永远从标签列右侧起排, 窄窗只在这个缩进内换行,
+   绝不回退到卡片最左; 按钮统一规格 = CS EnvBtn(高 30 / 最小宽 92 / 右距 6)。
+   2026-12-05 用户反馈"按钮随窗体换行还顶到最左侧"就是旧 .frow 的 flex-wrap 造成的。 */
+.envCard { background: var(--box); border: 1px solid var(--border); border-radius: 6px;
+  padding: 10px 12px; margin-bottom: 8px; }
+.envCard.last { margin-bottom: 0; }
+.envTitle { font-weight: 700; font-size: 13.5px; color: var(--text); margin-bottom: 8px;
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.envHead { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.envHead .envTitle { margin-bottom: 0; flex: 1 1 auto; }
+.envHead + .erow { margin-top: 8px; }
+.erow { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; min-width: 0; }
+.erow.top { align-items: flex-start; }
+.erow.top > .elbl { margin-top: 4px; }
+.erow.last, .ebtns.last { margin-bottom: 0; }
+.elbl { flex: none; width: 110px; min-width: 110px; color: var(--text); font-weight: 400; }
+.elblX { width: auto; max-width: 190px; }
+.elblX .weak { color: var(--muted); font-weight: 400; }
+.erow input[type=text], .erow select.fill { flex: 1 1 0; min-width: 0; }
+.ebtns { margin: 0 8px 0 110px; display: flex; flex-wrap: wrap; align-items: center; min-width: 0; }
+.ebtns.inline { flex: 1 1 0; margin: 0; }
+.envBtn { height: 30px; min-width: 92px; padding: 0 10px; margin: 0 6px 0 0; flex: none;
+  white-space: nowrap; vertical-align: middle; }
+.ehint { margin: 0 0 8px 110px; color: var(--muted); overflow-wrap: anywhere; }
+.ehint.flush { margin-left: 0; }
+.ehint.last { margin-bottom: 0; }
+.w280 { width: 280px; flex: none; max-width: 100%; }
+.cardRow { display: flex; align-items: center; gap: 8px; flex: none; min-width: 0; }
+.cardRow .fill { flex: 1 1 0; }
+.profbar { flex-direction: column; align-items: stretch; }
+.profbar .btnrow { margin-top: 6px; }
+
+/* Node 环境卡内文字(CS 三行 TextBlock) */
+.nline { font-family: Consolas, monospace; font-size: 13.5px; color: var(--text); margin: 0 0 4px; overflow-wrap: anywhere; }
+.nline.sub { color: var(--muted); }
 
 /* 局域网共享卡(CS LanShare: 蓝 #3574ef 共享 / 红 #da3633 停止共享) */
-.lanHead { display: flex; align-items: center; justify-content: space-between; }
 .lanBtn { background: #3574ef; border-color: rgba(240,246,252,.1); color: #fff; height: 30px;
-  min-width: 92px; padding: 0 10px; margin: 0 6px 0 0; }
+  width: 150px; flex: none; padding: 0 10px; }
 .lanBtn.on { background: #da3633; }
-.lanHint { font-size: 13.5px; color: var(--muted); margin: 0 0 6px 116px; overflow-wrap: anywhere; }
-.lanHint.warn { color: var(--orange); }
-.lanHint.ok { color: var(--glin); }
+#lblLanHint.warn { color: var(--orange); }
+#lblLanHint.ok { color: var(--glin); }
+
+/* 引擎版本管理弹窗(CS LlamaManagerWindow 同构: 表头行 / 列表 / 按钮行 / 下载面板 / 日志) */
+#modal.wide { max-width: 980px; width: 94%; height: 84vh; }
+#modal.wide #modalBody { display: none; }
+#modal.wide #modalExtra { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; padding: 10px 16px 8px; overflow: hidden; }
+.mgrHead { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; flex: none; }
+.mgrHead .envBtn { min-width: 80px; width: 80px; margin: 0; }
+.mgrHeadText { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mgrList { flex: 1 1 auto; min-height: 120px; overflow: auto; background: var(--box);
+  border: 1px solid var(--border); border-radius: 6px; }
+.mgrTable { width: 100%; border-collapse: collapse; font-size: 13px; }
+.mgrTable th { position: sticky; top: 0; background: var(--panel); text-align: left; font-weight: 600;
+  color: var(--muted); padding: 6px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; z-index: 1; }
+.mgrTable td { padding: 5px 8px; border-bottom: 1px solid var(--border); white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; max-width: 300px; cursor: default; }
+.mgrTable tbody tr:hover { background: #1e2733; }
+.mgrTable tbody tr.sel { background: #2d4a6b; color: #fff; }
+.mgrTable tbody tr.sel:hover { background: #2d5a8c; }
+.mgrTable td.mgrDir { font-family: Consolas, monospace; font-size: 12px; }
+.mgrOps { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 4px; flex: none; }
+.mgrOps .envBtn { margin: 0; }
+.mgrOps .envBtn.w120 { width: 120px; min-width: 120px; }
+.mgrOps .envBtn.w110 { width: 110px; min-width: 110px; }
+.mgrLog { flex: none; height: 130px; resize: none; margin-top: 4px; font-size: 12px; width: 100%; }
+#dlPanelHome:not(:empty) { margin-bottom: 8px; }
 /* 监测摘要条右上角截图键 */
 .stripHead { display: flex; justify-content: flex-end; margin: -4px 0 2px; }
 /* 推理状态条语义标签(条只摆真实量, 标签声明当前语义) */
@@ -126,6 +179,9 @@ input.wrap, .wrap { text-wrap: wrap; }
   white-space: nowrap; z-index: 1; }
 .pmTable td { padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
 .pmTable tbody tr:hover { background: #1b2430; }
+.pmTable tbody tr.sel { background: #2d4a6b; color: #fff; }
+.pmTable tbody tr.sel:hover { background: #2d5a8c; }
+.pmTable tbody tr { cursor: default; }
 .pmTable td.pmName { min-width: 150px; max-width: 240px; word-break: break-all; }
 .pmTable td.pmSpec { word-break: break-all; color: var(--muted); font-size: 12px; }
 .pmTable td.pmOps { white-space: nowrap; }
@@ -192,6 +248,10 @@ fieldset.runctl { border: 1px solid var(--border); border-radius: 8px; backgroun
   margin: 0; padding: 0 14px 12px; flex: none; }
 fieldset.runctl legend { color: var(--bright); font-weight: 700; padding: 0 8px; }
 .rungrid { display: grid; grid-template-columns: 1fr 1px 1fr; gap: 0 14px; }
+/* 最小窗宽(1000, 同 CS MinWidth)下右栏只有 ~560px: 每半边放不下 3×122 的按钮, 网格子项默认
+   min-width:auto 会把整页撑出横向滚动条。允许子项收缩, 第三个按钮在自己的半边内换行。 */
+.rungrid > * { min-width: 0; }
+.rungrid .runbtns { flex-wrap: wrap; }
 .vdivider { background: var(--border); width: 1px; height: 100%; }
 .svc { display: flex; flex-direction: column; gap: 7px; }
 .statusrow { display: flex; align-items: center; }

@@ -1331,15 +1331,20 @@ def api_toolchain_variants(_):
     toolchain.ensure_default_variant(prof)
     out = []
     for v in prof.get("LlamaVariants") or []:
-        lb = toolchain.local_build(v.get("Dir") or "") if v.get("Dir") else None
+        vd = v.get("Dir") or ""
+        installed = bool(toolchain.find_llama_server_exe(vd))
+        lb = (toolchain.local_build(vd) if installed else None) or v.get("Build") or None
         out.append({"name": v.get("Name", ""), "repo": v.get("Repo", ""),
-                    "dir": v.get("Dir", ""), "installed": bool(toolchain.find_llama_server_exe(v.get("Dir") or "")),
-                    "local_build": lb})
+                    "dir": vd, "installed": installed,
+                    "local_build": lb,
+                    # 后端以目录里实际装的为准(CS DetectBackend); 登记时记下的作兜底
+                    "backend": toolchain.detect_backend(vd) or (v.get("Backend") or ""),
+                    "git_checkout": bool(vd and toolchain.inside_git_checkout(vd))})
     active = prof.get("ActiveLlamaVariant")
     if not active and out:
         active = out[0]["name"]
     _, prof0 = current_profile()
-    return {"variants": out, "active": active,
+    return {"variants": out, "active": active, "running": bool(LLAMA.running),
             "backend": toolchain.resolve_backend(prof0),
             "backend_auto": toolchain.backend_preference(),
             "backend_choice": (prof0.get("LlamaBackend") or "").lower(),
@@ -1427,7 +1432,7 @@ def api_toolchain_add_installed(body):
     if foreign:
         return {"error": "拒绝登记该目录: %s\n  %s" % (dir_, why)}
     if not toolchain.find_llama_server_exe(dir_):
-        return {"error": "所选目录下没有 llama-server.exe(也找过 bin、build/bin 等常见子目录)。\n"
+        return {"error": "所选目录下没有 llama-server(也找过 bin、build/bin 等常见子目录)。\n"
                          "请确认这是解压后的 llama.cpp 程序目录。"}
     repo = ""
     repo_input = (body.get("repo") or "").strip()
@@ -1481,30 +1486,84 @@ def api_toolchain_dir_writeback(body):
     return {"ok": True}
 
 
-def api_toolchain_check_update(body):
-    """按激活变体的仓库 + 显卡后端查更新。"""
+def _pick_variant(body):
+    """检查更新/更新用哪个变体: (变体 dict, 名称, 报错文案)。
+
+    传了 name 就按名字找(**引擎管理弹窗里选中的那一行**, CS LlamaManagerWindow 同语义);
+    没传取激活变体(主页面「检查更新」按钮)。以前只有"激活变体"一条路: 弹窗里选了 A、
+    激活的是 B, 更新就落到 B 头上 —— 更新谁必须由调用方点名。
+    """
     _, prof = current_profile()
     toolchain.ensure_default_variant(prof)
+    vs = prof.get("LlamaVariants") or []
+    name = str((body or {}).get("name") or "").strip()
+    if name:
+        v = next((x for x in vs if x.get("Name") == name), None)
+        if v is None:
+            return None, name, "变体不存在: %s(列表可能已变, 请刷新后重试)" % name
+        return v, name, ""
     active = prof.get("ActiveLlamaVariant") or ""
-    v = next((x for x in prof.get("LlamaVariants") or [] if x.get("Name") == active), None) \
-        or (prof.get("LlamaVariants") or [{}])[0]
+    v = next((x for x in vs if x.get("Name") == active), None) or (vs[0] if vs else {})
+    return v, (v.get("Name") or active), ""
+
+
+def _dir_shared_with(prof, v, dir_):
+    """与 v 指向同一目录(realpath)的**其它**变体名。共用目录时更新一个=同时改掉其余,
+    必须在落盘前点明。"""
+    if not (dir_ or "").strip():
+        return []
+    try:
+        rp = os.path.realpath(dir_)
+    except OSError:
+        return []
+    out = []
+    for x in prof.get("LlamaVariants") or []:
+        xd = (x.get("Dir") or "").strip()
+        if x is v or not xd:
+            continue
+        try:
+            if os.path.realpath(xd) == rp:
+                out.append(x.get("Name") or "?")
+        except OSError:
+            continue
+    return out
+
+def api_toolchain_check_update(body):
+    """按**点名的变体**(没点名=激活变体)的仓库查更新。
+
+    后端(CS LlamaManagerWindow.CheckUpdateAsync 的 Linux 加强): CS 与旧版 Linux 都用
+    "手选/显卡自动"的后端去挑更新包; 但已装目录里装的是什么后端是既成事实 —— 2026-12-05
+    真机 ROCm 构建的目录, AMD 自动后端是 vulkan, 弹窗写"后端 vulkan", 一点更新就用 Vulkan
+    包覆盖 ROCm 安装。这里改为: 目录探测得到后端就按它(来源 detected), 探测不到才回落。
+    """
+    _, prof = current_profile()
+    v, name, err = _pick_variant(body)
+    if err:
+        return {"error": err}
     repo = v.get("Repo") or toolchain.DEFAULT_REPO
     dir_ = v.get("Dir") or prof.get("LlamaDir") or ""
-    backend = toolchain.resolve_backend(prof)
+    installed = bool(toolchain.find_llama_server_exe(dir_))
+    if installed:
+        backend, backend_src = toolchain.update_backend(dir_, prof)
+    else:
+        backend, backend_src = toolchain.resolve_backend(prof), "resolved"
+    shared = _dir_shared_with(prof, v, dir_)
     # 登记矛盾闸(层4½): 名字是 fork 家族而仓库官方时, 候选会被血缘过滤全数挡光,
     # 落进"误报网络不通"的歧路(CS 同款四处闸之一)——直接拒绝并给重登记指引。
-    # 判定用**实际被检变体**的名字: ActiveLlamaVariant 未设置时会兜底到 variants[0]
-    _gated36 = v.get("Name") or active
+    _gated36 = v.get("Name") or name
     if toolchain.registration_conflict(_gated36, repo):
         HUB.log("[更新] 拒绝检查: 登记矛盾(名=%s, 仓库=%s)" % (_gated36 or "?", repo))
         return {"error": toolchain.conflict_msg(_gated36)}
-    # 对齐自证: 检查对象=当前激活变体(名字/目录/仓库/后端), 错配在日志里一眼可见
-    HUB.log("[更新] 检查变体「%s」: 目录 %s，仓库 %s，后端 %s" % (active or "?", dir_ or "(未设置)", repo, backend))
+    # 对齐自证: 检查对象=点名的变体(名字/目录/仓库/后端), 错配在日志里一眼可见
+    HUB.log("[更新] 检查变体「%s」: 目录 %s，仓库 %s，后端 %s(%s)%s" % (
+        name, dir_ or "(未设置)", repo, backend,
+        "按目录里已装的" if backend_src == "detected" else "按显卡/手选",
+        ("；⚠ 该目录另被变体共用: %s" % "、".join(shared)) if shared else ""))
     try:
         release = toolchain.fetch_latest_llama_release(repo, backend, None)
     except Exception as ex:
         # 分叉: 仓库确实没有 Releases(源码 fork 常态, releases/latest 直连 404)≠ 网络问题。
-        # 探测预算封顶 10s: 它叠在上游已耗尽的 ~22s 之后, 不设上限会突破前端 30s 超时,
+        # 探测预算封顶 10s: 它叠在上游已耗尽的 ~22s 之后, 不设上限会突破前端超时,
         # fork 引导弹窗还没返回就被浏览器中止(OCR 评审 2026-11-21)。
         toolchain.begin_net_budget(10.0)
         try:
@@ -1516,7 +1575,7 @@ def api_toolchain_check_update(body):
             return {"error": "变体「%s」的仓库 %s 没有 GitHub Releases(源码 fork 的常态)。\n\n"
                              "预编译包检查更新不适用;它的更新方式是 git pull 后自行重建"
                              "(该 checkout 根有 BUILD-*.md)。\n解压式安装的变体(bin/ 这类目录)才走「检查更新」覆盖。"
-                             % (active or "?", repo),
+                             % (name, repo),
                     "cause": "no_releases", "hint": ""}
         return {"error": "查询失败(%s): %s" % (repo, ex), "cause": "upstream",
                 "hint": "上游查询走同一条链: 直连 + 三个镜像, 上次成功的候选优先, 明确失败过的候选"
@@ -1524,34 +1583,46 @@ def api_toolchain_check_update(body):
                         "不必重启服务。"
                         "如果错误里写\u201c未找到可用的资产\u201d, 那是该仓库没有这个后端的预编译包,"
                         "与网络无关, 换个后端(变体)即可。"}
-    local = toolchain.local_build(dir_)
+    local = toolchain.local_build(dir_) if installed else None
     latest = release.get("build", 0)
     mismatch = bool(local is not None and latest > 0 and local != latest and local > latest)
     return {"local": local, "latest": latest, "tag": release.get("tag"),
-            "repo": repo, "backend": backend, "asset_name": release.get("asset_name"),
-            "size": release.get("size"), "dir": dir_, "variant": active,
+            "repo": repo, "backend": backend, "backend_source": backend_src,
+            "backend_auto": toolchain.backend_preference(),
+            "backend_choice": (prof.get("LlamaBackend") or "").lower(),
+            "asset_name": release.get("asset_name"),
+            "size": release.get("size"), "dir": dir_, "variant": name,
+            "installed": installed, "shared_with": shared,
             "in_git_checkout": bool(toolchain.inside_git_checkout(dir_)),
             "up_to_date": local is not None and latest > 0 and local >= latest,
             "mismatch": mismatch}
 
 
 def api_toolchain_update(body):
+    """更新**点名的变体**(没点名=激活变体)的目录; 与检查更新同一套选变体/后端口径。"""
     _, prof = current_profile()
     if LLAMA.running:
         return {"error": "Llama 服务运行中,请先停止再更新"}
-    toolchain.ensure_default_variant(prof)
-    active = prof.get("ActiveLlamaVariant") or ""
-    v = next((x for x in prof.get("LlamaVariants") or [] if x.get("Name") == active), None) \
-        or (prof.get("LlamaVariants") or [{}])[0]
+    v, name, err = _pick_variant(body)
+    if err:
+        return {"error": err}
     repo = v.get("Repo") or toolchain.DEFAULT_REPO
     dir_ = v.get("Dir") or prof.get("LlamaDir") or ""
     if not dir_:
-        return {"error": "未设置 llama.cpp 目录"}
+        return {"error": "变体「%s」未设置 llama.cpp 目录" % name}
     # 单飞互斥(CS LlamaApplyBusy 同语义): 并发第二个更新请求在入口就拒绝, 不进任务
     if toolchain.apply_busy():
         return {"error": "已有 llama 更新在进行(单飞), 请等当前更新完成"}
+    # 共用目录闸: 同一目录被多个变体登记时, "更新变体 A"实际把 B、C 的程序也换了。
+    # 不替用户猜哪个才是要更新的, 点名后拒绝。
+    shared = _dir_shared_with(prof, v, dir_)
+    if shared:
+        HUB.log("[更新] 拒绝更新: 目录 %s 被变体 %s 与「%s」共用" % (dir_, "、".join(shared), name))
+        return {"error": "变体「%s」的目录同时被 %s 登记:\n  %s\n更新它会一并改掉这些变体的程序。"
+                         "请先在「🗂 管理引擎版本」里移除多余的登记(保留一个), 再更新。"
+                         % (name, "、".join(shared), dir_)}
     # 登记矛盾闸(层4½, 与检查更新同闸): 官方包不得作为 fork 家族变体的更新源
-    _gated36 = v.get("Name") or active
+    _gated36 = v.get("Name") or name
     if toolchain.registration_conflict(_gated36, repo):
         HUB.log("[更新] 拒绝更新: 登记矛盾(名=%s, 仓库=%s)" % (_gated36 or "?", repo))
         return {"error": toolchain.conflict_msg(_gated36)}
@@ -1560,17 +1631,27 @@ def api_toolchain_update(body):
     foreign, why = toolchain.is_internal_or_foreign_dir(dir_)
     if foreign:
         HUB.log("[更新] 拒绝更新目标: %s —— %s" % (dir_, why))
-        return {"error": "变体「%s」的目录不能作为更新目标: %s\n  %s" % (active or "?", dir_, why)}
+        return {"error": "变体「%s」的目录不能作为更新目标: %s\n  %s" % (name, dir_, why)}
     # 与检查更新同源的拒绝: git checkout(fork/自建)不进下载任务, 文案与 apply_llama_update 一致
     git_root = toolchain.inside_git_checkout(dir_)
     if git_root:
         return {"error": "变体「%s」的目录在 git checkout 里,不适用预编译包覆盖更新:\n  %s\n(向上找到 .git: %s)\n"
                          "fork/自建目录请 git pull 后自行重建(参考 checkout 根的 BUILD-*.md);\n"
-                         "解压式安装的目录(bin/ 这类)才走预编译覆盖。" % (active or "?", dir_, git_root)}
-    backend = toolchain.resolve_backend(prof)
+                         "解压式安装的目录(bin/ 这类)才走预编译覆盖。" % (name, dir_, git_root)}
+    # 后端与检查更新同源: 已装目录按实际装的后端(ROCm 不被 Vulkan 包覆盖)
+    backend, backend_src = toolchain.update_backend(dir_, prof)
+    HUB.log("[更新] 更新变体「%s」: 目录 %s，仓库 %s，后端 %s(%s)"
+            % (name, dir_, repo, backend, "按目录里已装的" if backend_src == "detected" else "按显卡/手选"))
+
     def job(jl):
         ok, msg = updates.llama_update(dir_, HUB.log, jl, repo=repo, backend=backend)
-        return {"ok": ok, "msg": msg}
+        if ok:
+            # 登记项记下本次装上的 build 与后端(CS 更新后回写 v.Build 同语义),
+            # 引擎管理表的 Build/后端列不必每次都跑 llama-server --version
+            v["Build"] = toolchain.local_build(dir_) or v.get("Build")
+            v["Backend"] = toolchain.detect_backend(dir_) or v.get("Backend") or ""
+            persist_config()
+        return {"ok": ok, "msg": msg, "variant": name}
     return {"job": run_job("llama-update", job)}
 
 
@@ -1638,7 +1719,7 @@ def api_plugins_audit(body):
                 or p["dead_peers"] or p.get("peer_unknown"))
     locked = sum(1 for p in plugins if p["locked"])
     ver = compat.get_dsh_version(dsh_dir)
-    return {"plugins": plugins, "writebacks": writebacks,
+    return {"plugins": plugins, "writebacks": writebacks, "version": ver or "",
             "summary": "DSH %s · 插件 %d 个 · 错误 %d · 警告 %d · 锁定停用 %d" % (
                 ver or "?", len(plugins), errs, warns, locked),
             "dsh_running": not _dsh_running_guard()}

@@ -69,7 +69,8 @@ function showModal(args0) {
     }
     const render = (e) => {
       _modalCurrent = e;
-      const { title, body = "", buttons = [], extra = null } = e.args;
+      const { title, body = "", buttons = [], extra = null, wide = false } = e.args;
+      $("modal").classList.toggle("wide", !!wide);   // 引擎管理弹窗要表格+按钮+日志, 用宽版
       $("modalTitle").textContent = title;
       $("modalBody").innerHTML = body;
       const bx = $("modalExtra");
@@ -285,10 +286,10 @@ function syncLanPanel() {
     hint.textContent = "✅ 已共享（重启 Llama 后生效）：局域网设备用 http://" + ip + ":" + port +
       "/v1 （OpenAI 兼容）访问" + (key.length === 0
         ? "；⚠ 未设 API 密钥——同网段任何设备无需认证即可调用，建议上方填写" : "；已启用 API 密钥认证");
-    hint.className = "lanHint " + (key.length === 0 ? "warn" : "ok");
+    hint.className = "ehint flush last " + (key.length === 0 ? "warn" : "ok");
   } else {
     hint.textContent = "当前仅本机可访问（http://127.0.0.1:" + port + "）。点右上「共享到局域网」= llama.cpp --host 0.0.0.0（重启 Llama 后生效）";
-    hint.className = "lanHint";
+    hint.className = "ehint flush last";
   }
 }
 async function lanShareToggle() {
@@ -1329,15 +1330,27 @@ async function pollNodeEnv() {
       : "未能查询最新 v24.x 版本号（网络不可用或镜像不可达）");
   } catch (e) { /* ignore */ }
 }
+/* 任务日志落点: 引擎管理弹窗打开期间任务输出写进弹窗底部的日志框(CS MgrLog 同语义);
+   弹窗没开时写进「运行日志」(CS: "日志见「运行日志」")。运行环境页不再放日志框。 */
+let _jobLogEl = null;
+function _jobResultText(j) {
+  const r = j.result;
+  if (r && typeof r === "object") return String(r.msg || r.error || JSON.stringify(r));
+  return String(r ?? "");
+}
 async function pollJobInto(id, logEl, seen) {
+  if (logEl === undefined) logEl = _jobLogEl;
+  const emit = (t) => {
+    if (logEl) { logEl.value += t + "\n"; logEl.scrollTop = logEl.scrollHeight; }
+    else logLine("[任务] " + t);
+  };
   for (;;) {
     const j = await api("job", { id });
     for (const l of j.log || []) {
-      if (!seen.has(l)) { seen.add(l); logEl.value += l + "\n"; logEl.scrollTop = logEl.scrollHeight; }
+      if (!seen.has(l)) { seen.add(l); emit(l); }
     }
     if (j.status !== "running") {
-      logEl.value += (j.status === "done" ? "✔ 完成: " : "✘ 失败: ") + j.result + "\n";
-      logEl.scrollTop = logEl.scrollHeight;
+      emit((j.status === "done" ? "✔ 完成: " : "✘ 失败: ") + _jobResultText(j));
       await pollNodeEnv();
       return j;
     }
@@ -1346,9 +1359,10 @@ async function pollJobInto(id, logEl, seen) {
 }
 
 /* --------------------------- 变体面板 --------------------------- */
+/* --------------------------- 变体面板 --------------------------- */
 async function refreshVariants() {
   try {
-    const r = await api("toolchains/variants", {}, 30000);   // 每个变体要跑一次 llama-server --version(各 8s 上限)
+    const r = await api("toolchains/variants", {}, 30000);   // 每个变体要认一次后端(build 号有缓存)
     const sel = $("comboVariant");
     sel.innerHTML = "";
     for (const v of r.variants || []) {
@@ -1358,13 +1372,33 @@ async function refreshVariants() {
       sel.appendChild(o);
     }
     sel.value = r.active || "";
+    if (PROF) PROF.ActiveLlamaVariant = r.active || PROF.ActiveLlamaVariant || "";
     const cb = $("comboBackend");
     cb.value = (r.backend_choice || "").toLowerCase();
     $("backendHint").dataset.auto = r.backend_auto || r.backend || "vulkan";
+    // 文案同 CS BackendChoice.Hint: "生效: vulkan（自动检测）" / "生效: rocm（手动）"
     $("backendHint").textContent = r.backend_choice
-      ? "生效: " + r.backend + "(手动)"
-      : "生效: " + (r.backend || "?") + "(自动检测)";
+      ? "生效: " + r.backend + "（手动）"
+      : "生效: " + (r.backend || "?") + "（自动检测）";
   } catch (e) { /* ignore */ }
+}
+/* 变体表是每方案独立、且由服务端(安装/添加/扫描/切换/移除)改写的: 客户端手里那份 PROF 会陈旧。
+   之后的 collectProfile() 再把陈旧列表写回配置就会把刚加的变体抹掉, 所以变体操作之后只把
+   **变体相关三个字段**按服务端现状对齐, 不碰页面上其它未保存的编辑。 */
+async function syncVariantFields() {
+  const b = await api("bootstrap", {}, 20000);
+  const name = (b.config && b.config.CurrentProfile) || CFG.CurrentProfile;
+  const sp = (b.config && b.config.Profiles && b.config.Profiles[name]) || null;
+  if (!sp) return;
+  CFG.Profiles = CFG.Profiles || {};
+  CFG.Profiles[name] = Object.assign(CFG.Profiles[name] || {}, {
+    LlamaVariants: sp.LlamaVariants, ActiveLlamaVariant: sp.ActiveLlamaVariant, LlamaDir: sp.LlamaDir });
+  Object.assign(PROF, { LlamaVariants: sp.LlamaVariants, ActiveLlamaVariant: sp.ActiveLlamaVariant });
+  if ((sp.LlamaDir || "") !== (PROF.LlamaDir || "") || $("inLlamaDir").value.trim() !== (sp.LlamaDir || "")) {
+    PROF.LlamaDir = sp.LlamaDir || "";
+    $("inLlamaDir").value = PROF.LlamaDir;
+    refreshPreview();
+  }
 }
 async function installVariantDialog() {
   const box = document.createElement("div");
@@ -1403,9 +1437,9 @@ async function installVariantDialog() {
   const job = await api("toolchains/variants/install", {
     repo: repoIn.value.trim(), name: nameIn.value.trim(), dir: dirIn.value.trim()
   });
-  const logEl = $("nodeLog");
   const seen = new Set();
-  const r = await pollJobInto(job.job, logEl, seen);
+  const r = await pollJobInto(job.job, undefined, seen);
+  await syncVariantFields();
   await refreshVariants();
   if (r.status === "done" && r.result?.ok) showNotice(String(r.result.msg).split("\n")[0], "success");
   else if (r.status !== "done") showNotice("变体安装失败", true);
@@ -1416,7 +1450,7 @@ async function installVariantDialog() {
 async function addInstalledVariantDialog() {
   const box = document.createElement("div");
   box.innerHTML = `
-    <div class="tiny" style="margin-bottom:4px">程序目录(含 llama-server.exe,也找过 bin、build/bin 等子目录):</div>
+    <div class="tiny" style="margin-bottom:4px">程序目录(含 llama-server,也找过 bin、build/bin 等子目录):</div>
     <div style="display:flex;gap:6px">
       <input type="text" id="vDir2" class="mono fill">
       <button id="vBrowse2">浏览…</button>
@@ -1444,8 +1478,8 @@ async function addInstalledVariantDialog() {
     dir: dirIn.value.trim(), name: nameIn.value.trim(), repo: repoIn.value.trim()
   });
   if (r.error) { showNotice(r.error, true); return; }
+  await syncVariantFields();
   await refreshVariants();
-  if (r.dir) { PROF.LlamaDir = r.dir; $("inLlamaDir").value = r.dir; }
   showNotice(r.msg, "success");
 }
 
@@ -1718,12 +1752,14 @@ async function saveConfigFile(notify = true) {
 }
 
 /* ============================== 更新检查 ================================ */
-async function checkUpdateLlama() {
+async function checkUpdateLlama(name) {
+  name = String(name || $("comboVariant").value || "").trim();
+  if (!name) { showNotice("还没有任何版本: 请在「🗂 管理引擎版本」里安装或添加", "warn"); return; }
   showNotice("正在查询上游版本(GitHub API 直连+镜像, 通常几秒)…");
   // 服务端一次上游查询的预算约 22s, 前端必须比它更耐心, 否则先被浏览器中止
-  const r = await api("toolchains/check_update", {}, 30000);
+  const r = await api("toolchains/check_update", { name }, 30000);
   if (r.error) {
-    logLine("[更新] llama.cpp 检查失败: " + r.error);
+    logLine(`[更新] 版本「${name}」检查失败: ` + r.error);
     if (r.cause === "no_releases") {
       // 仓库确实没有 Releases(源码 fork)≠ 网络问题: 中性提示引导 git 更新, 不当报错吓人
       await showModal({
@@ -1742,23 +1778,41 @@ async function checkUpdateLlama() {
     }
     return;
   }
-  if (r.up_to_date && !r.mismatch) { showNotice(`llama.cpp 已是最新(build ${r.local} ≥ ${r.latest})`, "success"); return; }
+  if (!r.installed) {
+    logLine(`[更新] 版本「${name}」尚未安装(${r.dir || "未设目录"}), 没有可更新的程序`);
+    showNotice(`版本「${name}」尚未安装(目录里没有 llama-server): 请用「＋ 安装新变体」, 或移除这条登记。`, "warn");
+    return;
+  }
+  if ((r.shared_with || []).length) {
+    // 同一目录被多个版本登记: 更新谁都是一起改, 服务端也会拒绝, 这里先把话说明白
+    logLine(`[更新] 版本「${name}」的目录另被 ${r.shared_with.join("、")} 登记, 未检查`);
+    showNotice(`版本「${name}」的目录同时被 ${r.shared_with.join("、")} 登记:\n${r.dir}\n更新会一并改掉它们。请先在「🗂 管理引擎版本」里移除多余登记(保留一个)。`, "warn");
+    return;
+  }
+  const bsrc = r.backend_source === "detected" ? "按目录里已装的" : "按显卡/手选";
+  if (r.up_to_date && !r.mismatch) {
+    logLine(`[更新] 版本「${name}」已是最新(build ${r.local} ≥ ${r.latest}, 后端 ${r.backend})`);
+    showNotice(`版本「${name}」已是最新(build ${r.local} ≥ 上游 ${r.latest})`, "success"); return;
+  }
   // git checkout(fork/自建): 预编译覆盖必然被后端拒绝, 直接给出正确路径, 不弹注定失败的确认框
   if (r.in_git_checkout) {
-    logLine(`[更新] 变体「${r.variant ?? ""}」目录在 git checkout 里, 预编译包覆盖不适用(${r.dir})`);
-    showNotice("该变体目录在 git checkout 里(fork/自建): 本地 build 号与上游 release 不可比, "
+    logLine(`[更新] 版本「${name}」目录在 git checkout 里, 预编译覆盖不适用(${r.dir})`);
+    showNotice("该版本的目录在 git checkout 里(fork/自建): 本地 build 号与上游 release 不可比, "
       + "预编译包覆盖已被禁止; 更新请 git pull 后自行重建(checkout 根有 BUILD-*.md)", true);
     return;
   }
   let extra = "";
   if (r.mismatch) extra = `\n\n⚠ 本地 build ${r.local} 与上游 ${r.latest} 不一致(可能是分支/CI 构建)。若加载模型报 ggml type 错误,请删除该目录后重新安装。`;
+  // 后端与检查/更新一致: 目录探测得到的后端优先于显卡自动(AMD 机上 ROCm 安装不会被 Vulkan 包覆盖)
   const v = await showModal({
-    title: "llama.cpp 更新(" + (r.variant ? `变体「${r.variant}」· ` : "") + (r.repo || "") + ")",
-    body: mEsc(`变体: ${r.variant ?? "?"}\n目录: ${r.dir ?? "?"}\n本地 build: ${r.local ?? "未知"}\n上游最新: ${r.latest}(${r.tag})\n后端: ${r.backend}\n资产: ${r.asset_name}(${fmtN((r.size || 0) / GIB, 1)} GB)${extra}\n\n下载并整目录覆盖(只动二进制,不碰模型)?`),
+    title: "llama.cpp 更新(版本「" + name + "」· " + (r.repo || "") + ")",
+    body: mEsc(`变体: ${name}\n目录: ${r.dir ?? "?"}\n本地 build: ${r.local ?? "未知"}\n上游最新: ${r.latest}(${r.tag})\n后端: ${r.backend}(${bsrc})\n资产: ${r.asset_name}(${fmtN((r.size || 0) / GIB, 1)} GB)${extra}\n\n将下载并整目录覆盖到:\n  ${r.dir ?? "?"}\n\n（仅更新二进制,不触碰模型）`),
     buttons: [{ label: "取消", value: "no" }, { label: "更新", cls: "primary", value: "yes" }]
   });
   if (v !== "yes") return;
-  const j = await api("toolchains/update");
+  logLine(`[更新] 版本「${name}」${r.local ?? "?"} → ${r.latest}, 后端 ${r.backend}(${bsrc}): 开始更新 ${r.dir}`);
+  // 点名变体: 更新落到弹窗里展示的那个版本, 而不是"此刻的激活变体"
+  const j = await api("toolchains/update", { name });
   if (j.error) { showNotice(j.error, true); return; }
   // 下载面板(CS DlPanel 同语义): 任务跑着的同时 1s 轮进度, 空闲即收
   const dlTimer = setInterval(async () => {
@@ -1767,11 +1821,14 @@ async function checkUpdateLlama() {
     } catch { /* 状态查询失败不打断下载轮询 */ }
   }, 1000);
   try {
-    const rr = await pollJobInto(j.job, $("nodeLog"), new Set());
-    if (rr.status === "done" && rr.result?.ok) showNotice(String(rr.result.msg).split("\n")[0]);
+    const rr = await pollJobInto(j.job, undefined, new Set());
+    if (rr.status === "done" && rr.result?.ok) showNotice(String(rr.result.msg).split("\n")[0], "success");
+    else showNotice("更新失败: " + (rr.result?.msg || rr.result?.error || ""), "error");
   } finally {
     clearInterval(dlTimer);
     renderDlPanel(null);
+    await syncVariantFields();
+    await refreshVariants();
   }
 }
 
@@ -1795,7 +1852,7 @@ async function scanLlamaInstalls() {
   showNotice("正在全盘扫描 llama-server 安装(上限 60s), 结果出来后弹窗勾选登记…");
   const j = await api("toolchains/scan");
   if (j.error) { showNotice(j.error, true); return; }
-  const rr = await pollJobInto(j.job, $("nodeLog"), new Set());
+  const rr = await pollJobInto(j.job, undefined, new Set());
   if (rr.status !== "done" || !rr.result?.ok) return;
   const hits = rr.result.hits || [];
   if (!hits.length) { showNotice("扫描完成: 本机没有发现 llama-server 安装", "warn"); return; }
@@ -1826,7 +1883,7 @@ async function scanLlamaInstalls() {
     buttons: [{ label: "取消", value: "no" }, { label: `✓ 登记所选 (${unreg})`, cls: "primary", value: "yes" }]
   });
   if (v !== "yes") return;
-  let added = 0; const errs = []; let picked = 0;
+  let added = 0; const errs = []; let picked = 0; const addedNames = new Set();
   for (const { hit, row } of rows) {
     const cb = row.querySelector("input[type=checkbox]");
     if (!cb.checked) continue;
@@ -1834,21 +1891,150 @@ async function scanLlamaInstalls() {
     // 名称去重(CS UniqueVariantName): 冲突追加「 (2)」「 (3)」
     let name = row.querySelector(".scanName").value.trim();
     if (!name) { errs.push("(未命名): 名称不能为空"); continue; }
-    const taken = new Set((PROF.LlamaVariants || []).map(x => x.Name));
+    // 名称去重按**服务端现状**(同 CS UniqueVariantName): 循环里刚登记的名字也在内
+    const taken = new Set([...(PROF.LlamaVariants || []).map(x => x.Name), ...addedNames]);
     if (taken.has(name)) {
       let n = 2; while (taken.has(name + " (" + n + ")")) n++;
       name = name + " (" + n + ")";
     }
+    addedNames.add(name);
     logLine(`[变体] 扫描登记「${name}」→ ${hit.dir}（仓库 ${hit.repo || "ggml-org/llama.cpp"}）`);
-    const r = await api("toolchains/add_installed",
-      { profile: collectProfile(), name, dir: hit.dir, repo: hit.repo || "", activate: false });
+    // 路由全名是 toolchains/variants/add_installed(2026-12-05 真机: 这里写成了
+    // toolchains/add_installed → 服务端 "unknown api" → 扫到的版本一个都登记不上)。
+    // 不带 profile: 登记只改服务端的变体表, 客户端那份陈旧方案不该参与。
+    const r = await api("toolchains/variants/add_installed",
+      { name, dir: hit.dir, repo: hit.repo || "", activate: false });
     if (r.error) errs.push(name + ": " + String(r.error).split("\n")[0]);
     else added++;
   }
-  refreshVariants();
+  await syncVariantFields();
+  await refreshVariants();
   if (!picked) { showNotice("没有勾选任何条目, 未登记"); return; }
   if (errs.length) showNotice(`已登记 ${added} 个; ${errs.length} 个失败:\n${errs.join("\n")}`, "warn");
-  else if (added) showNotice(`已登记 ${added} 个变体`, "success");
+  else if (added) showNotice(`已登记 ${added} 个版本(未切换当前版本)`, "success");
+}
+
+/* 🗂 管理引擎版本(CS LlamaManagerWindow 同构): 表头行(刷新 + 摘要) / 变体列表 /
+   按钮行(安装·添加已安装·扫描本机·检查更新·设为当前·移除) / 下载面板 / 日志。
+   「检查更新」「设为当前」「移除」都作用于**列表里选中的那一行**(双击行 = 设为当前)。
+   2026-12-05 用户反馈: 这些按钮原先全挤在主页「变体」一行里, 且更新只认激活变体。 */
+async function llamaManager() {
+  const box = document.createElement("div");
+  box.style.cssText = "display:flex;flex-direction:column;flex:1 1 auto;min-height:0";
+  box.innerHTML = `
+    <div class="mgrHead"><button id="mgrRefresh" class="envBtn" title="重新读取各版本的安装状态/build/后端">⟳ 刷新</button>
+      <span class="mgrHeadText" id="mgrHead">正在读取变体状态...</span></div>
+    <div class="mgrList"><table class="mgrTable">
+      <thead><tr><th>变体</th><th>状态</th><th>Build</th><th>后端</th><th>仓库</th><th>目录</th></tr></thead>
+      <tbody id="mgrRows"></tbody></table></div>
+    <div class="mgrOps">
+      <button id="mgrInstall" class="envBtn w120" title="从 GitHub Releases 下载安装其它 llama.cpp 分支，与现有版本并存">＋ 安装新变体</button>
+      <button id="mgrAdd" class="envBtn w120" title="把已有 llama.cpp 程序目录注册为版本">＋ 添加已安装</button>
+      <button id="mgrScan" class="envBtn w110" title="检索本机全部 llama-server 安装，勾选登记为版本">🔍 扫描本机</button>
+      <button id="mgrUpd" class="envBtn w110" title="更新选中的版本（进度见下方面板；git checkout 被拒绝；保持该目录已装的后端）">🔄 检查更新</button>
+      <button id="mgrActive" class="envBtn w110" title="设为当前版本（Llama 运行中不可切换）">⭐ 设为当前</button>
+      <button id="mgrRemove" class="envBtn w110" title="移除选中版本（不删文件；至少保留一个）">🗑 移除变体</button>
+    </div>
+    <div id="mgrDl"></div>
+    <textarea id="mgrLog" class="mgrLog mono" readonly spellcheck="false"></textarea>`;
+  const q = (id) => box.querySelector("#" + id);
+  const logEl = q("mgrLog");
+  const mlog = (t) => { logEl.value += t + "\n"; logEl.scrollTop = logEl.scrollHeight; };
+  let data = null, busy = false, selName = "";
+  const selected = () => (data && (data.variants || []).find(v => v.name === selName)) || null;
+
+  const buttons = () => {
+    const vs = (data && data.variants) || [], hasSel = !!selected();
+    const running = !!(data && data.running);
+    q("mgrUpd").disabled = !hasSel || busy;
+    q("mgrActive").disabled = !hasSel || busy || running;
+    q("mgrRemove").disabled = !hasSel || busy || vs.length <= 1;
+    for (const id of ["mgrInstall", "mgrAdd", "mgrScan", "mgrRefresh"]) q(id).disabled = busy;
+  };
+  const render = () => {
+    const vs = (data && data.variants) || [], running = !!(data && data.running);
+    const tb = q("mgrRows");
+    tb.innerHTML = "";
+    for (const v of vs) {
+      const tr = document.createElement("tr");
+      const state = v.name === data.active ? "★ 当前" : (v.installed ? "" : "未安装");
+      const backend = v.installed ? ({ rocm: "ROCm", cuda: "CUDA", sycl: "SYCL", vulkan: "Vulkan" }[v.backend] || "CPU") : "";
+      const cells = [v.name, state,
+        v.installed ? ("b" + (v.local_build ?? "?")) : "—", backend, v.repo || "", v.dir || ""];
+      cells.forEach((c, i) => {
+        const td = document.createElement("td");
+        td.textContent = c;
+        if (i === 5) { td.className = "mgrDir"; td.title = v.dir || ""; }
+        if (i === 0 && v.git_checkout) td.title = "目录在 git checkout 里: 不适用预编译覆盖更新";
+        tr.appendChild(td);
+      });
+      if (v.name === selName) tr.classList.add("sel");
+      tr.onclick = () => { selName = v.name; tb.querySelectorAll("tr").forEach(x => x.classList.remove("sel")); tr.classList.add("sel"); buttons(); };
+      tr.ondblclick = () => { selName = v.name; render(); q("mgrActive").click(); };
+      tb.appendChild(tr);
+    }
+    q("mgrHead").textContent = "当前激活: " + ((data && data.active) || "(无)") + " · 变体 " + vs.length + " 个"
+      + (running ? " · ⚠ 引擎运行中（切换/更新被禁）" : "");
+    buttons();
+  };
+  const reload = async () => {
+    try { data = await api("toolchains/variants", {}, 30000); }
+    catch (e) { mlog("读取变体状态失败: " + e.message); data = null; }
+    if (data && !selected()) selName = (data.variants || [{}])[0]?.name || "";
+    render();
+  };
+  const after = async () => { await reload(); await syncVariantFields(); await refreshVariants(); };
+  const run = (fn) => async () => {
+    if (busy) return;
+    busy = true; buttons();
+    try { await fn(); }
+    catch (e) { mlog("出错: " + (e.message || e)); showNotice(e.message || String(e), "error"); }
+    finally { busy = false; await after(); }
+  };
+  q("mgrRefresh").onclick = run(async () => {});
+  q("mgrInstall").onclick = run(() => installVariantDialog());
+  q("mgrAdd").onclick = run(() => addInstalledVariantDialog());
+  q("mgrScan").onclick = run(() => scanLlamaInstalls());
+  q("mgrUpd").onclick = run(() => checkUpdateLlama(selName));
+  q("mgrActive").onclick = run(async () => {
+    const v = selected(); if (!v) return;
+    const r = await api("toolchains/variants/switch", { name: v.name });
+    if (r.error) { showNotice(r.error, true); return; }
+    mlog("[版本] 已切换当前版本: " + v.name + "（仓库 " + (v.repo || "") + "）");
+    showNotice(r.msg || ("已切换到 " + v.name));
+    refreshPreview();
+  });
+  q("mgrRemove").onclick = run(async () => {
+    const v = selected(); if (!v) return;
+    const r0 = await showModal({ title: "移除版本",
+      body: mEsc(`从列表移除版本「${v.name}」？\n（不删除磁盘上的程序文件；至少保留一个版本）`),
+      buttons: [{ label: "取消", value: null }, { label: "移除", cls: "danger", value: "yes" }] });
+    if (r0 !== "yes") return;
+    const r = await api("toolchains/variants/remove", { name: v.name });
+    if (r.error) { showNotice(r.error, true); return; }
+    mlog("[版本] 已移除: " + v.name);
+    selName = "";
+  });
+
+  // 下载面板挪进弹窗(CS 的 DlPanel 就在管理窗口里), 关闭时放回主页占位处
+  const home = $("dlPanelHome"), dl = $("dlPanel"), dlPrev = dl.parentNode;
+  q("mgrDl").appendChild(dl);
+  const prevLog = _jobLogEl;
+  _jobLogEl = logEl;
+  busy = true; buttons();
+  try {
+    await reload();
+    busy = false; buttons();
+    await showModal({ title: "🦙 引擎版本管理（llama.cpp）", body: "", extra: box, wide: true,
+      buttons: [{ label: "关闭", cls: "primary", value: "close" }] });
+  } finally {
+    _jobLogEl = prevLog;
+    busy = false;
+    dl.style.display = "none";
+    (home || dlPrev).appendChild(dl);
+    await syncVariantFields();
+    await refreshVariants();
+  }
 }
 
 /* 模型自动填充(CS AutoFill 同语义): alias 只在为空或仍等于上次自动值时覆盖(用户手改过的不动);
@@ -1911,7 +2097,7 @@ async function backupDshEnv() {
   if (!out) { showNotice("请填写备份文件路径", "warn"); return; }
   const j = await api("dsh/backup", { profile: profName, out });
   if (j.error) { showNotice(j.error, "error"); return; }
-  const rr = await pollJobInto(j.job, $("nodeLog"), new Set());
+  const rr = await pollJobInto(j.job, undefined, new Set());
   if (rr.status === "done" && rr.result?.ok) showNotice(rr.result.msg, "success");
   else showNotice("备份失败: " + (rr.result?.msg || rr.result?.error || ""), "error");
 }
@@ -1941,7 +2127,7 @@ async function restoreDshEnv() {
   if (v2 !== "yes") return;
   const j = await api("dsh/restore", { profile: "web", zip });
   if (j.error) { showNotice(j.error, "error"); return; }
-  const rr = await pollJobInto(j.job, $("nodeLog"), new Set());
+  const rr = await pollJobInto(j.job, undefined, new Set());
   if (rr.status === "done" && rr.result?.ok) showNotice(rr.result.msg, rr.result.completed ? "success" : "warn");
   else showNotice("恢复失败: " + (rr.result?.msg || rr.result?.error || ""), "error");
 }
@@ -2019,156 +2205,167 @@ async function _checkUpdateDshInner(dir) {
 }
 
 /* ============================== 插件管理 ================================ */
-let PM_BUSY = false;
+/* 🗂 插件管理 —— 同构 CS PluginManagerWindow:
+   表头徽标行 / 列表(插件·版本·状态·依赖声明·peer 问题, 选中一行) /
+   按钮行(⟳ 刷新·✅ 激活·⏻ 停用并锁定·⬆ 升级到最新·⚖ 版本豁免·🗑 卸载·📁 打开目录·📦 安装本地插件)。
+   2026-12-05 之前是"每行一串小按钮 + 说明列", 与 Windows 形态不同; 现改为**作用于选中行**,
+   操作后在弹窗内原地刷新(不再叠一层新弹窗)。 */
 async function pluginManager() {
   const prof = collectProfile();
-  const r = await api("dsh/plugins/audit", { profile: prof });
-  if (r.error) { showNotice(r.error, true); return; }
-  const items = r.plugins || [];
+  let data = null, selName = "", busy = false;
   const box = document.createElement("div");
-  const runningHint = r.dsh_running
-    ? '<span class="mbadge warnBadge">⚠ DSH 运行中(升级/卸载/安装被拒)</span>' : "";
-  // 表格化(用户反馈"乱糟糟"): 插件 | 版本 | 状态 | 说明 | 操作, thead 吸顶
-  const rows = [];
-  for (const p of items) {
-    const peers = (p.peer_issues || []).slice(0, 2)
-      .map(x => `${x.dep} ${x.range}(装 ${x.installed})`).join("; ");
-    const notes = [];
-    if (peers) notes.push("peer 不兼容: " + peers);
-    if ((p.dead_peers || []).length) notes.push("死依赖: " + p.dead_peers.join(", "));
-    if ((p.peer_unknown || []).length) notes.push("未判定(需 DSH 源码树): " + p.peer_unknown.join(", "));
-    if ((p.missing_specs || []).length) notes.push("缺依赖: " + p.missing_specs.join(", "));
-    if ((p.errors || []).length) notes.push(p.errors.join("; "));
-    const stateCls = p.state_label === "已启用" ? ""
-      : p.state_label === "被外部重新激活" ? "warnBadge" : "";
-    rows.push(`<tr>
-      <td class="pmName"><b>${mEsc(p.name)}</b>
-        <div class="pmSpec" title="${mEsc(p.spec || "")}">${mEsc(p.spec || "(bundle)")}</div></td>
-      <td>${mEsc(p.version || "?")}${String(p.spec || "").startsWith("file:") ? ' <span class="mbadge">本地</span>' : ""}</td>
-      <td><div class="pmBadges">
-        <span class="mbadge ${stateCls}">${mEsc(p.state_label)}</span>
-        ${p.compatible ? "" : '<span class="mbadge warnBadge">peer 不兼容</span>'}
-        ${p.exempted ? '<span class="mbadge">已豁免</span>' : ""}
-        ${(p.dead_peers || []).length ? `<span class="mbadge warnBadge">死依赖 ${p.dead_peers.length}</span>` : ""}
-      </div></td>
-      <td class="pmNote">${notes.length ? mEsc(notes.join("\n")) : "—"}</td>
-      <td class="pmOps"></td>
-    </tr>`);
-  }
-  const nErr = items.filter(p => (p.errors || []).length).length;
-  const nPinned = items.filter(p => p.locked).length;
-  const headEl = document.createElement("div");
-  headEl.className = "tiny"; headEl.style.cssText = "margin-bottom:6px;display:flex;flex-wrap:wrap;gap:4px";
-  headEl.innerHTML = `<span class="mbadge">DSH ${mEsc(r.version || "?")}</span><span class="mbadge">插件 ${items.length} 个</span>` +
-    `<span class="mbadge">错误 ${nErr}</span><span class="mbadge">锁定停用 ${nPinned} 个</span>${runningHint}` +
-    '<span class="mbadge" id="pmBusy" style="display:none"></span>';
-  box.innerHTML = `<div style="max-height:360px;overflow:auto;border:1px solid var(--border);border-radius:6px">
-    <table class="pmTable"><thead><tr>
-      <th>插件</th><th>版本</th><th>状态</th><th>说明</th><th>操作</th>
-    </tr></thead><tbody>${rows.join("")}</tbody></table></div>`;
-  box.insertBefore(headEl, box.firstChild);
-  const list = box.querySelector("tbody");
-  const trs = list.querySelectorAll("tr");
-  items.forEach((p, i) => {
-    trs[i].ondblclick = async () => {
-      if (!p.dir) return;
-      try { const rr = await api("dsh/plugins/open_dir", { dir: p.dir }); if (rr.error) showNotice(rr.error, "error"); }
-      catch (e) { showNotice(e.message, "error"); }
-    };
-    const ops = trs[i].querySelector(".pmOps");
-    const mk = (label, fn, cls, cond = true) => {
-      if (!cond) return;
-      const b = document.createElement("button");
-      b.textContent = label; b.style.padding = "2px 8px"; b.style.fontSize = "11px";
-      if (cls) b.className = "pmbtn " + cls;
-      b.onclick = async () => {
-        if (PM_BUSY) { showNotice("上一个操作还在进行，请等它完成后再点", "warn"); return; }
-        PM_BUSY = true;
-        const busy = box.querySelector("#pmBusy");
-        if (busy) { busy.style.display = ""; busy.textContent = "正在" + label + " …（其它操作已暂时禁用）"; }
-        box.querySelectorAll("button").forEach(x => { x.disabled = true; });
-        try { await fn(); } catch (e) { showNotice(e.message, true); }
-        PM_BUSY = false;
-        pluginManager();
-      };
-      ops.appendChild(b);
-    };
-    mk("激活", async () => {
-      const rr = await api("dsh/plugins/set_active", { profile: prof, name: p.name, active: true });
-      showNotice(rr.msg || "已激活");
-    }, "primary", !p.in_bundles && !p.locked);
-    if (p.locked) {
-      mk("启用并解锁", async () => {
-        const rr = await api("dsh/plugins/set_active", { profile: prof, name: p.name, active: true });
-        showNotice(rr.msg || "已启用");
-      });
-    } else {
-      mk("停用并锁定", async () => {
-        const v2 = await showModal({
-          title: "停用并锁定", body: mEsc(`停用并锁定 "${p.name}"?\n\n将从 dsh.profile.bundles 移除并写入锁定列表:\n· 即使被 DSH 网页端插件管理/市场插件写回,启动器审计也会自动移除\n· 适合 peer 版本错位、client 模块加载失败等需要长期停用的插件`),
-          buttons: [{ label: "取消", value: null }, { label: "确认停用并锁定", cls: "danger", value: 1 }]
-        });
-        if (!v2) return;
-        const rr = await api("dsh/plugins/set_active", { profile: prof, name: p.name, active: false });
-        showNotice(rr.msg || "已停用");
-      });
+  box.style.cssText = "display:flex;flex-direction:column;flex:1 1 auto;min-height:0";
+  box.innerHTML = `
+    <div class="mgrHead"><button id="pmRefresh" class="envBtn" title="重新读取插件状态">⟳ 刷新</button>
+      <span class="mgrHeadText" id="pmHead">正在读取插件状态...</span></div>
+    <div class="mgrList"><table class="pmTable">
+      <thead><tr><th>插件</th><th>版本</th><th>状态</th><th>依赖声明</th><th>peer 问题</th></tr></thead>
+      <tbody id="pmRows"></tbody></table></div>
+    <div class="ehint flush" id="pmDetail" style="margin:6px 0 0;max-height:64px;overflow:auto"></div>
+    <div class="mgrOps">
+      <button id="pmActivate" class="envBtn" title="把选中插件加回 bundles 并解除锁定">✅ 激活</button>
+      <button id="pmToggle" class="envBtn" title="从 bundles 移除并写入锁定列表（启动器审计会自动维持停用）">⏻ 停用并锁定</button>
+      <button id="pmUpgrade" class="envBtn" title="升级到注册表最新版（先预检门禁）">⬆ 升级到最新</button>
+      <button id="pmExempt" class="envBtn" title="写入精确版本豁免：只跳过版本校验">⚖ 版本豁免</button>
+      <button id="pmUninstall" class="envBtn" title="pnpm remove（需先停止 DSH）">🗑 卸载</button>
+      <button id="pmOpenDir" class="envBtn" title="打开插件所在目录">📁 打开目录</button>
+      <button id="pmInstall" class="envBtn" title="从本地目录 / tgz 安装插件">📦 安装本地插件</button>
+    </div>`;
+  const q = (id) => box.querySelector("#" + id);
+  const selected = () => (data && (data.plugins || []).find(p => p.name === selName)) || null;
+
+  const buttons = () => {
+    const p = selected(), has = !!p;
+    q("pmActivate").disabled = !has || busy || !(p.locked || !p.in_bundles);
+    q("pmToggle").disabled = !has || busy || !(p.in_bundles && !p.locked);
+    q("pmUpgrade").disabled = !has || busy || !(p.spec && !String(p.spec).startsWith("file:"));
+    q("pmExempt").disabled = !has || busy || !(p.compatible === false && !p.exempted);
+    q("pmUninstall").disabled = !has || busy;
+    q("pmOpenDir").disabled = !has || busy || !p.dir;
+    q("pmInstall").disabled = busy;
+    q("pmRefresh").disabled = busy;
+  };
+  const render = () => {
+    const items = (data && data.plugins) || [];
+    const nErr = items.filter(p => (p.errors || []).length).length;
+    const nPinned = items.filter(p => p.locked).length;
+    q("pmHead").textContent = `DSH ${data.version || "?"} · 插件 ${items.length} 个 · 错误 ${nErr} · 锁定停用 ${nPinned} 个`
+      + (data.dsh_running ? " · ⚠ DSH 运行中（升级/卸载/安装被拒）" : "");
+    const tb = q("pmRows");
+    tb.innerHTML = "";
+    for (const p of items) {
+      const tr = document.createElement("tr");
+      const stateCls = p.state_label === "已启用" ? "" : (p.state_label === "被外部重新激活" ? "warnBadge" : "");
+      const peerTxt = [
+        ...(p.peer_issues || []).map(x => `${x.dep} ${x.range}(装 ${x.installed})`),
+        ...((p.dead_peers || []).length ? ["死依赖: " + p.dead_peers.join(", ")] : []),
+        ...((p.missing_specs || []).length ? ["缺依赖: " + p.missing_specs.join(", ")] : []),
+        ...((p.peer_unknown || []).length ? ["未判定(需 DSH 源码树): " + p.peer_unknown.join(", ")] : []),
+      ].join("\n") || "—";
+      const cells = [
+        `<td class="pmName"><b>${mEsc(p.name)}</b></td>`,
+        `<td>${mEsc(p.version || "?")}${String(p.spec || "").startsWith("file:") ? ' <span class="mbadge">本地</span>' : ""}${p.exempted ? ' <span class="mbadge">已豁免</span>' : ""}</td>`,
+        `<td><div class="pmBadges"><span class="mbadge ${stateCls}">${mEsc(p.state_label)}</span>${p.compatible ? "" : '<span class="mbadge warnBadge">peer 不兼容</span>'}${(p.dead_peers || []).length ? `<span class="mbadge warnBadge">死依赖 ${p.dead_peers.length}</span>` : ""}</div></td>`,
+        `<td class="pmSpec" title="${mEsc(p.spec || "")}">${mEsc(p.spec || "(bundle)")}</td>`,
+        `<td class="pmNote">${mEsc(peerTxt)}</td>`];
+      tr.innerHTML = cells.join("");
+      if (p.name === selName) tr.classList.add("sel");
+      tr.onclick = () => { selName = p.name; render(); };
+      tr.ondblclick = () => { selName = p.name; render(); if (!q("pmOpenDir").disabled) q("pmOpenDir").click(); };
+      tb.appendChild(tr);
     }
-    mk("升级", async () => {
-      const pv = await api("dsh/plugins/preview_update", { profile: prof, name: p.name }, 45000);   // registry 两个源各 15s
-      if (pv.error) { showNotice(pv.error, true); return; }
-      if (pv.up_to_date) { showNotice(`已是最新(${pv.installed})`); return; }
-      let confirmMsg = `升级 ${p.name}: ${pv.installed} → ${pv.latest}?`;
-      if (pv.gate_blocked) confirmMsg += `\n\n⚠ ${pv.concern || "可能被 DSH 门禁拒绝"}`;
-      else if (pv.concern) confirmMsg += `\n\n⚠ ${pv.concern}`;
-      const vv = await showModal({ title: "升级插件", body: mEsc(confirmMsg),
-        buttons: [{ label: "取消", value: null }, { label: "升级", cls: "primary", value: 1 }] });
-      if (!vv) return;
-      const rr = await api("dsh/plugins/upgrade", { profile: prof, name: p.name }, 900000);   // pnpm add 上限 900s
-      showNotice(rr.ok ? rr.msg : rr.error, !rr.ok);
-    }, "primary", p.spec && !String(p.spec).startsWith("file:"));
-    mk("豁免本版", async () => {
-      const rr = await api("dsh/plugins/exempt", { profile: prof, name: p.name, version: p.version });
-      showNotice(rr.msg || "已豁免");
-    }, null, p.compatible === false && !p.exempted);
-    mk("卸载", async () => {
-      if (r.dsh_running) {
-        await showModal({ title: "需要先停止 DSH", body: mEsc("该操作需要先停止 DSH（会运行 pnpm 修改插件目录）。"),
-          buttons: [{ label: "确定", cls: "primary", value: 1 }] });
-        return;
-      }
-      const v3 = await showModal({
-        title: "卸载插件",
-        body: mEsc(`卸载 "${p.name}"?\n\n将从 dsh.profile.bundles 移除并执行 pnpm remove ${p.name}。\n若其他插件依赖它（peer），那些插件会转为"缺依赖"状态。`),
-        buttons: [{ label: "取消", value: null }, { label: "卸载", cls: "danger", value: "yes" }]
-      });
-      if (v3 !== "yes") return;
-      const rr = await api("dsh/plugins/uninstall", { profile: prof, name: p.name }, 620000);   // pnpm remove 上限 600s
-      showNotice(rr.ok ? rr.msg : rr.error, !rr.ok);
-    });
-    mk("打开目录", async () => {
-      const rr = await api("dsh/plugins/open_dir", { dir: p.dir });
-      if (rr.error) showNotice(rr.error, true);
-    });
+    const p = selected();
+    const notes = p ? (p.errors && p.errors.length ? p.errors : []) : [];
+    q("pmDetail").textContent = p
+      ? `${p.name}: ${(p.errors || []).length ? (p.errors || []).join("; ") : (p.dir || "")}`
+      : "点击一行选中插件; 双击 = 打开目录";
+    buttons();
+  };
+  const load = async () => {
+    try {
+      const r = await api("dsh/plugins/audit", { profile: prof });
+      if (r.error) { showNotice(r.error, true); if (!data) throw new Error(r.error); return; }
+      data = r;
+      const items = data.plugins || [];
+      if (!selected()) selName = (items[0] || {}).name || "";
+    } catch (e) { if (!data) throw e; }
+    render();
+  };
+  const act = (fn) => async () => {
+    const p = selected();
+    if (!p || busy) return;
+    busy = true; buttons();
+    try { await fn(p); }
+    catch (e) { showNotice(e.message || String(e), "error"); }
+    finally { busy = false; await load(); }
+  };
+  q("pmRefresh").onclick = act(async () => {});
+  q("pmActivate").onclick = act(async (p) => {
+    const rr = await api("dsh/plugins/set_active", { profile: prof, name: p.name, active: true });
+    if (rr.error) { showNotice(rr.error, "error"); return; }
+    showNotice(rr.msg || (p.locked ? "已启用并解锁" : "已激活"), "success");
   });
-  await showModal({
-    title: "🗂 插件管理", body: "", extra: box,
-    buttons: [
-      { label: "📥 安装本地插件", value: "install" },
-      { label: "🔄 刷新", value: "refresh" },
-      { label: "关闭", cls: "primary", value: 1 }
-    ]
-  }).then(async v => {
-    if (v === "refresh") { pluginManager(); return; }
-    if (v === "install") {
-      try {
-        const v2 = await browsePicker("plugin_src");
-        if (!v2) { pluginManager(); return; }
-        const rr = await api("dsh/plugins/install_local", { profile: prof, source: v2 }, 1500000);   // pnpm pack 600s + add 900s
-        showNotice(rr.ok ? (rr.msg || "已安装") : (rr.error || rr.msg || "安装失败"), !(rr.ok));
-        pluginManager();
-      } catch (e) { showNotice("安装失败: " + (e.message || e), true); pluginManager(); }
+  q("pmToggle").onclick = act(async (p) => {
+    const v2 = await showModal({
+      title: "停用并锁定", body: mEsc(`停用并锁定 "${p.name}"?\n\n将从 dsh.profile.bundles 移除并写入锁定列表:\n· 即使被 DSH 网页端插件管理/市场插件写回,启动器审计也会自动移除\n· 适合 peer 版本错位、client 模块加载失败等需要长期停用的插件`),
+      buttons: [{ label: "取消", value: null }, { label: "确认停用并锁定", cls: "danger", value: 1 }]
+    });
+    if (!v2) return;
+    const rr = await api("dsh/plugins/set_active", { profile: prof, name: p.name, active: false });
+    if (rr.error) { showNotice(rr.error, "error"); return; }
+    showNotice(rr.msg || "已停用并锁定", "success");
+  });
+  q("pmUpgrade").onclick = act(async (p) => {
+    const pv = await api("dsh/plugins/preview_update", { profile: prof, name: p.name }, 45000);   // registry 两个源各 15s
+    if (pv.error) { showNotice(pv.error, true); return; }
+    if (pv.up_to_date) { showNotice(`已是最新(${pv.installed})`); return; }
+    let confirmMsg = `升级 ${p.name}: ${pv.installed} → ${pv.latest}?`;
+    if (pv.gate_blocked) confirmMsg += `\n\n⚠ ${pv.concern || "可能被 DSH 门禁拒绝"}`;
+    else if (pv.concern) confirmMsg += `\n\n⚠ ${pv.concern}`;
+    const vv = await showModal({ title: "升级插件", body: mEsc(confirmMsg),
+      buttons: [{ label: "取消", value: null }, { label: "升级", cls: "primary", value: 1 }] });
+    if (!vv) return;
+    const rr = await api("dsh/plugins/upgrade", { profile: prof, name: p.name }, 900000);   // pnpm add 上限 900s
+    showNotice(rr.ok ? rr.msg : rr.error, !rr.ok ? "error" : "success");
+  });
+  q("pmExempt").onclick = act(async (p) => {
+    const rr = await api("dsh/plugins/exempt", { profile: prof, name: p.name, version: p.version });
+    if (rr.error) { showNotice(rr.error, "error"); return; }
+    showNotice(rr.msg || "已写入版本豁免", "success");
+  });
+  q("pmUninstall").onclick = act(async (p) => {
+    if (data.dsh_running) {
+      await showModal({ title: "需要先停止 DSH", body: mEsc("该操作需要先停止 DSH（会运行 pnpm 修改插件目录）。"),
+        buttons: [{ label: "确定", cls: "primary", value: 1 }] });
+      return;
     }
+    const v3 = await showModal({
+      title: "卸载插件",
+      body: mEsc(`卸载 "${p.name}"?\n\n将从 dsh.profile.bundles 移除并执行 pnpm remove ${p.name}。\n若其他插件依赖它（peer），那些插件会转为"缺依赖"状态。`),
+      buttons: [{ label: "取消", value: null }, { label: "卸载", cls: "danger", value: "yes" }]
+    });
+    if (v3 !== "yes") return;
+    const rr = await api("dsh/plugins/uninstall", { profile: prof, name: p.name }, 620000);   // pnpm remove 上限 600s
+    if (!rr.ok) selName = "";
+    showNotice(rr.ok ? rr.msg : rr.error, !rr.ok ? "error" : "success");
   });
+  q("pmOpenDir").onclick = act(async (p) => {
+    const rr = await api("dsh/plugins/open_dir", { dir: p.dir });
+    if (rr.error) showNotice(rr.error, "error");
+  });
+  q("pmInstall").onclick = act(async () => {
+    const v2 = await browsePicker("plugin_src");
+    if (!v2) return;
+    const rr = await api("dsh/plugins/install_local", { profile: prof, source: v2 }, 1500000);   // pnpm pack 600s + add 900s
+    showNotice(rr.ok ? (rr.msg || "已安装") : (rr.error || rr.msg || "安装失败"), !(rr.ok) ? "error" : "success");
+  });
+  busy = true;
+  try {
+    await load();
+    busy = false; buttons();
+    await showModal({ title: "🗂 插件管理", body: "", extra: box, wide: true,
+      buttons: [{ label: "关闭", cls: "primary", value: "close" }] });
+  } finally { busy = false; }
 }
 
 /* ============================== 事件绑定 ================================ */
@@ -2324,14 +2521,19 @@ function wire() {
     } catch (e) { showNotice("打开 DSH 失败: " + e.message, true); }
   };
   $("btnRebuildDsh").onclick = async () => {
+    // 同 CS RebuildDsh_Click: 重建完成后**自动启动**(以前调的是 dsh/rebuild, 重建完就停在那里,
+    // 与 Windows 的"完成后自动重启"不一致, 按钮提示却写着会重启)
+    const running = dshBusyNow();
     const v = await showModal({
-      title: "重建 DSH(全量三步)",
-      body: "1/3 pnpm clean\n2/3 pnpm build:lib\n3/3 vite build(apps/web)\n\nDSH 运行中会先停止(等 ≤20s)。确认开始?",
+      title: "重建 DSH",
+      body: mEsc("将全量重建 DSH 编译产物（clean + build:lib + build:web）\n"
+        + (running ? "\nDSH 正在运行，会先停止。\n" : "") + "\n重建完成后自动做兼容性检查并启动。\n继续？"),
       buttons: [{ label: "取消", value: "no" }, { label: "开始重建", cls: "primary", value: "yes" }]
     });
     if (v !== "yes") return;
-    const r = await api("dsh/rebuild", { profile: collectProfile() });
+    const r = await api("dsh/rebuild_and_start", { profile: collectProfile() });
     if (r.error) showNotice(r.error, true);
+    else logLine("[DSH] 重建已开始(进度见运行日志), 完成后自动启动");
   };
   // 维护工具
   $("btnCompat").onclick = () => showCompatModal().catch(e => showNotice(e.message, true));
@@ -2472,7 +2674,12 @@ async function showCompatModal() {
   $("btnSearchLlama").onclick = async () => {
     logLine("[检索] 正在检索 llama-server(最长 45s)...");
     const r = await api("search", { target: "llama" }, 60000);   // 服务端 BFS 上限 45s
-    if (r.result) { $("inLlamaDir").value = r.result; logLine("[检索] 找到: " + r.result); refreshPreview(); }
+    if (r.result) {
+      $("inLlamaDir").value = r.result; logLine("[检索] 找到: " + r.result); refreshPreview();
+      // 程序化赋值不触发 change 事件: 检索结果要像手改一样落进当前版本的目录(CS TextChanged 同语义)
+      PROF.LlamaDir = r.result;
+      api("toolchains/variants/dir_writeback", { dir: r.result }).catch(() => {});
+    }
     else showNotice("未找到 llama-server", true);
   };
   $("btnSearchDsh").onclick = async () => {
@@ -2482,45 +2689,29 @@ async function showCompatModal() {
     else showNotice("未找到 DSH 项目", true);
   };
   $("btnUpdLlama").onclick = () => checkUpdateLlama().catch(e => showNotice(e.message, true));
-  $("btnScanLlama").onclick = () => scanLlamaInstalls().catch(e => showNotice(e.message, true));
   $("btnDlCancel").onclick = async () => {
     const r = await api("toolchains/dl_cancel");
     showNotice(r.cancelled ? "已请求取消下载, 服务端正在中止…" : "当前没有在途下载");
   };
   $("btnUpdDsh").onclick = () => checkUpdateDsh().catch(e => showNotice(e.message, true));
-  // 变体
+  // 版本(变体): 下拉切换 + 「🗂 管理引擎版本」(安装/添加/扫描/更新/移除都在管理弹窗里, 同 CS)
   $("comboVariant").onchange = async () => {
-    const r = await api("toolchains/variants/switch", { name: $("comboVariant").value });
+    const name = $("comboVariant").value;
+    const r = await api("toolchains/variants/switch", { name });
     if (r.error) { showNotice(r.error, true); refreshVariants(); return; }
     if (r.ok) {
+      PROF.ActiveLlamaVariant = name;
       PROF.LlamaDir = r.new_dir ?? PROF.LlamaDir;
       $("inLlamaDir").value = PROF.LlamaDir || "";
       showNotice(r.msg);
       refreshPreview();
     }
   };
-  $("btnAddVariant").onclick = () => installVariantDialog().catch(e => showNotice(e.message, true));
-  $("btnAddInstalled").onclick = () => addInstalledVariantDialog().catch(e => showNotice(e.message, true));
-  // 手改 llama 目录 → 落进激活变体的 Dir(Windows TextChanged 同语义);
-  // 否则启动用 LlamaDir 而检查更新用变体 Dir, 两端会指向不同目录。
-  // change 只在用户编辑失焦时触发, applyProfile/切换变体的程序化赋值不会触发。
-  $("inLlamaDir").addEventListener("change", async () => {
-    try { await api("toolchains/variants/dir_writeback", { dir: $("inLlamaDir").value.trim() }); } catch (e) { /* 静默: 非关键路径 */ }
-  });
-  $("btnRemoveVariant").onclick = async () => {
-    const name = $("comboVariant").value;
-    const v = await showModal({ title: "移除变体",
-      body: mEsc(`从列表移除变体「${name}」？\n（不删除磁盘上的程序文件）`),
-      buttons: [{ label: "取消", value: null }, { label: "移除", cls: "danger", value: "yes" }] });
-    if (v !== "yes") return;
-    const r = await api("toolchains/variants/remove", { name });
-    if (r.error) showNotice(r.error, true);
-    else { await refreshVariants(); await loadAll(); }
-  };
+  $("btnManageLlama").onclick = () => llamaManager();
   // Node 环境
   $("btnInstallNodeEnv").onclick = async () => {
     const job = await api("node/install");
-    await pollJobInto(job.job, $("nodeLog"), new Set());  // seen 随 job 新建(全局 Set 会吞合法重复行)
+    await pollJobInto(job.job, null, new Set());   // Node 安装日志进「运行日志」  // seen 随 job 新建(全局 Set 会吞合法重复行)
   };
   $("btnRefreshNodeEnv").onclick = pollNodeEnv;
   $("btnCopyNodeDiag").onclick = async () => {
@@ -2529,7 +2720,7 @@ async function showCompatModal() {
     try { const r = await api("diag", {}, 15000); txt = r && r.text ? r.text : JSON.stringify(r, null, 2); }
     catch (e) { txt = "诊断文本取失败: " + (e.message || e); }
     try { await navigator.clipboard.writeText(txt); showNotice(`📋 诊断信息已复制到剪贴板（${txt.length} 字符），可直接粘贴给维护者。`, "success"); }
-    catch (e) { $("nodeLog").value += txt + "\n"; showNotice("复制到剪贴板失败，诊断文本已写入下方日志框", "warn"); }
+    catch (e) { logLine(txt); showNotice("复制到剪贴板失败，诊断文本已写入「📜 运行日志」", "warn"); }
   };
   // 备份/恢复插件环境(CS BackupDshPlugins_Click / RestoreDshPlugins_Click 同语义)
   $("btnDshBackupCfg").onclick = () => backupDshEnv().catch(e => showNotice(e.message, "error"));

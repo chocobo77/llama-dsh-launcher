@@ -440,19 +440,78 @@ def apply_busy():
     return _APPLY_LOCK.locked()
 
 
+# 版本探测缓存: 键=llama-server 的 realpath, 值=(mtime, size, build)。变体面板/引擎管理每次
+# 刷新都要给每个变体标 build 号, 以前每刷新一次就把每个 llama-server --version 重跑一遍
+# (各 8s 上限); 文件没换过结论不会变。
+_ver_cache = {}
+
+
 def local_build(llama_dir):
-    """运行 llama-server --version 提取 build 号(8s 超时)。
+    """运行 llama-server --version 提取 build 号(8s 超时); 同一可执行文件结果缓存。
     新版构建把版本横幅打到 stderr, 两路合并后再匹配。"""
     exe = find_llama_server_exe(llama_dir)
     if not exe:
         return None
+    key, sig = None, None
+    try:
+        key = os.path.realpath(exe)
+        st = os.stat(exe)
+        sig = (st.st_mtime_ns, st.st_size)
+        hit = _ver_cache.get(key)
+        if hit and hit[0] == sig:
+            return hit[1]
+    except OSError:
+        key = None
     try:
         r = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=8)
         out = (r.stdout or "") + (r.stderr or "")
         m = re.search(r"build\s+(\d+)", out)
-        return int(m.group(1)) if m else None
+        build = int(m.group(1)) if m else None
     except Exception:
-        return None
+        build = None
+    if key:
+        _ver_cache[key] = (sig, build)
+    return build
+
+
+# 已装目录的后端探测(CS UpdateService.DetectBackend 的 Linux 形态): 看 llama-server 旁边的
+# libggml-<后端>.so。判定顺序同 CS(ROCm → CUDA → Vulkan), 另加 SYCL。
+_BACKEND_LIBS = (("rocm", "libggml-hip"), ("cuda", "libggml-cuda"), ("sycl", "libggml-sycl"),
+                 ("vulkan", "libggml-vulkan"))
+
+
+def detect_backend(llama_dir):
+    """返回目录里实际装的后端('rocm'/'cuda'/'sycl'/'vulkan'), 探测不到返回 ''。
+
+    2026-12-05 真机: ~/.local/opt/llama.cpp 是 ROCm 构建(带 libggml-hip.so), 而 AMD 显卡的
+    自动后端是 vulkan —— 检查更新弹窗写着"后端 vulkan", 一点更新就用 Vulkan 包覆盖 ROCm 安装。
+    更新已装目录必须以**目录里实际装的是什么**为准, 这个函数就是那双眼睛。
+    """
+    try:
+        exe = find_llama_server_exe(llama_dir)
+        probe = os.path.dirname(exe) if exe else (llama_dir or "").strip().strip('"')
+        if not probe or not os.path.isdir(probe):
+            return ""
+        names = [n.lower() for n in os.listdir(probe)]
+        # 源码树形态时二进制在 build/bin, 库也在那里; probe 已是 exe 所在目录
+        for backend, lib in _BACKEND_LIBS:
+            if any(n.startswith(lib) for n in names):
+                return backend
+    except OSError:
+        pass
+    return ""
+
+
+def update_backend(llama_dir, profile):
+    """给**已装**目录挑更新包的后端: (后端, 来源)。
+
+    来源 'detected' = 按目录里实际装的后端(保持原样, 不换后端); 'resolved' = 探测不到
+    (CPU 构建/空目录)时回落到 手选后端 → 显卡自动。
+    """
+    d = detect_backend(llama_dir)
+    if d:
+        return d, "detected"
+    return resolve_backend(profile), "resolved"
 
 
 def find_llama_server_exe(llama_dir):

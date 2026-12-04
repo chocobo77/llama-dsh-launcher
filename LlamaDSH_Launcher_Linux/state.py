@@ -147,10 +147,33 @@ def save_config(cfg):
     try:
         if os.path.isfile(path):
             shutil.copy2(path, path + ".bak")
+            _rotate_backups(path)
     except OSError:
         pass
     _atomic_write_json(path, cfg)
     return path
+
+
+_BACKUP_KEEP = 12
+
+
+def _rotate_backups(path):
+    """保存前再留一份带时间戳的旧版本, 只留最近 _BACKUP_KEEP 份。
+
+    单一 .bak 只挡得住"覆盖一次": 坏配置落盘后只要再保存一次(例如运行中的启动器退出时),
+    .bak 就被坏配置自己顶掉, 好版本彻底没了(2026-12-05 一晚上真实发生了两次: 一次是自测,
+    一次是调试脚本直接 import main)。滚动副本让"连续被覆盖几次"都还能找回。
+    """
+    import glob as _glob
+    # 文件名带微秒: 同一秒内连存两次(测试/脚本里很常见)不能互相覆盖
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    shutil.copy2(path, "%s.bak-%s" % (path, stamp))
+    olds = sorted(_glob.glob(path + ".bak-2*"))
+    for old in olds[:-_BACKUP_KEEP]:
+        try:
+            os.remove(old)
+        except OSError:
+            pass
 
 
 def load_state():
