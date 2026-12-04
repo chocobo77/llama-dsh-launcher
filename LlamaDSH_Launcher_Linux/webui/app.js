@@ -109,8 +109,12 @@ const NOTICE_KINDS = {
 };
 let noticeTimer = null;
 function showNotice(text, kind) {
-  let k = (kind === true) ? "error" : (kind === false || kind === undefined || kind === null) ? "info"
-        : (NOTICE_KINDS[kind] ? kind : "info");
+  let k = "info";
+  if (kind === true) {
+    k = "error";                       // 旧布尔调用点兼容: true=error
+  } else if (typeof kind === "string" && NOTICE_KINDS[kind]) {
+    k = kind;                          // false/undefined/null/未知级别 → info
+  }
   if (text === undefined || text === null || String(text).trim() === "") {
     text = k === "error" ? "(操作失败,详情见运行日志)" : "已完成";
   }

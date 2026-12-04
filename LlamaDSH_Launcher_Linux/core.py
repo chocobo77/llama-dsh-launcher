@@ -239,6 +239,7 @@ class LlamaRunner:
         self.takeover_suppress_until = 0.0
         # 接管实例的过程日志续接源(--log-file): stdout 管道对外部进程不可得
         self._file_tail_stop = threading.Event()
+        self._file_tail_thread = None
         self._file_tail_path = None
 
     @property
@@ -505,9 +506,15 @@ class LlamaRunner:
             self.hub.log("[接管] 日志文件不存在, 无法尾随: %s" % (path or "(空)"), "WARN")
             return
         self._stop_file_tail()
+        # join 等旧线程真正退出再挂新的: 同路径重启时旧线程的 path 恒等判断挡不住它
+        # (它醒来后 _file_tail_path == path 仍成立), 必须等它退出, 否则双尾随每行打两遍
+        old = self._file_tail_thread
+        if old is not None:
+            old.join(timeout=1.5)   # 循环周期 0.4s, 1.5s 足够退出
         self._file_tail_path = path
         self._file_tail_stop.clear()
-        threading.Thread(target=self._file_tail_loop, daemon=True).start()
+        self._file_tail_thread = threading.Thread(target=self._file_tail_loop, daemon=True)
+        self._file_tail_thread.start()
 
     def _stop_file_tail(self):
         self._file_tail_stop.set()
@@ -859,7 +866,13 @@ class DshRunner:
             return False
 
     def _start_tailer(self, start_at_end=False):
-        self._stop_tailer()          # 已有尾随先停: 双尾随会把每行日志打两遍
+        # 已有尾随先停: 双尾随会把每行日志打两遍。join 等旧线程真正退出再 clear ——
+        # 否则旧线程正睡在 _tail_loop 尾部的 tailer_stop.wait(0.4) 里, clear 后醒来
+        # is_set() 已为 False → 继续循环, 与新线程双尾随(启动失败自动重试的必经路径)。
+        self._stop_tailer()
+        old = self._tail_thread
+        if old is not None:
+            old.join(timeout=1.5)    # 循环周期 0.4s, 1.5s 足够退出
         self.tailer_stop.clear()
         self._tail_thread = threading.Thread(target=self._tail_loop, args=(start_at_end,), daemon=True)
         self._tail_thread.start()

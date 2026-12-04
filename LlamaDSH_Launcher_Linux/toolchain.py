@@ -695,11 +695,15 @@ class _DlGated(IOError):
 def _dl_one(u, part, expected_size, expected_digest, timeout_secs, gate_enabled, floor):
     """对单个源做一次完整下载尝试(含长度/哈希校验)。
 
-    慢源闸门(gate_enabled 时): 开跑 8s 平均速度低于下限, 或 10s 零字节
-    (卡死连接 socket 超时兜不到 —— read 不抛异常只是不来数据)→ 抛 _DlGated 弃源。
+    慢源闸门(gate_enabled 时): 开跑 8s 平均速度低于下限, 或 10s 零字节 → 抛 _DlGated 弃源。
+    socket 超时压到 30s(Windows 用 1s 周期 abort 任务断开阻塞读, urllib 没有等价物):
+    timeout 是单次 read 的上限, 传整体预算 1200s 会让"headers 已到、body 挂起"的连接
+    阻塞 1200s 才抛 —— 期间到不了任何 1s tick, 10s 零字节分支永远轮不到。
+    压到 30s 后活跃连接不受影响(每次 read 有字节即返回), trickle 慢流由 8s 平均速度
+    闸门兜住, 完全挂起 30s 弃源。
     """
     req = urllib.request.Request(u, headers=UA)
-    with urllib.request.urlopen(req, timeout=timeout_secs) as r, open(part, "wb") as f:
+    with urllib.request.urlopen(req, timeout=min(timeout_secs, 30)) as r, open(part, "wb") as f:
         received = 0
         t0 = time.time()
         last_tick = t0
