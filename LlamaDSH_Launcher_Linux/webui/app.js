@@ -1576,10 +1576,11 @@ async function scanLlamaInstalls() {
     buttons: [{ label: "取消", value: "no" }, { label: "登记选中的变体", cls: "primary", value: "yes" }]
   });
   if (v !== "yes") return;
-  let added = 0; const errs = [];
+  let added = 0; const errs = []; let picked = 0;
   for (const { hit, row } of rows) {
     const cb = row.querySelector("input[type=checkbox]");
     if (!cb.checked) continue;
+    picked++;
     const name = row.querySelector(".scanName").value.trim();
     if (!name) { errs.push("(未命名): 名称不能为空"); continue; }
     const r = await api("toolchains/add_installed",
@@ -1588,6 +1589,7 @@ async function scanLlamaInstalls() {
     else added++;
   }
   refreshVariants();
+  if (!picked) { showNotice("没有勾选任何条目, 未登记"); return; }
   if (errs.length) showNotice(`已登记 ${added} 个; ${errs.length} 个失败:\n${errs.join("\n")}`, "warn");
   else if (added) showNotice(`已登记 ${added} 个变体`, "success");
 }

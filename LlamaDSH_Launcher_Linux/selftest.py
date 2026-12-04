@@ -5379,6 +5379,11 @@ try:
     _r36e = main.api_toolchain_check_update({})
     check("血缘矛盾闸③: update/check 拒绝矛盾登记(不给'网络不通'误报)",
           bool(_r36e.get("error")) and "重新登记" in _r36e["error"], str(_r36e)[:160])
+    main.CONFIG["Profiles"]["web"] = {"LlamaVariants": [{"Name": "prism-b936", "Repo": "", "Dir": "/tmp/no36"}],
+                                      "ActiveLlamaVariant": ""}
+    _r36e2 = main.api_toolchain_check_update({})
+    check("血缘矛盾闸③b: 激活名未设置时按**兜底变体**的名判定(variants[0] 不漏检)",
+          bool(_r36e2.get("error")) and "重新登记" in _r36e2["error"], str(_r36e2)[:160])
     _r36f = main.api_toolchain_update({})
     check("血缘矛盾闸④: update/do 拒绝矛盾登记且不落 job",
           bool(_r36f.get("error")) and "job" not in _r36f, str(_r36f)[:160])

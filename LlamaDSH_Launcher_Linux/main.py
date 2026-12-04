@@ -1210,10 +1210,12 @@ def api_toolchain_check_update(body):
     dir_ = v.get("Dir") or prof.get("LlamaDir") or ""
     backend = toolchain.resolve_backend(prof)
     # 登记矛盾闸(层4½): 名字是 fork 家族而仓库官方时, 候选会被血缘过滤全数挡光,
-    # 落进"误报网络不通"的歧路(CS 同款四处闸之一)——直接拒绝并给重登记指引
-    if toolchain.registration_conflict(active, repo):
-        HUB.log("[更新] 拒绝检查: 登记矛盾(名=%s, 仓库=%s)" % (active or "?", repo))
-        return {"error": toolchain.conflict_msg(active)}
+    # 落进"误报网络不通"的歧路(CS 同款四处闸之一)——直接拒绝并给重登记指引。
+    # 判定用**实际被检变体**的名字: ActiveLlamaVariant 未设置时会兜底到 variants[0]
+    _gated36 = v.get("Name") or active
+    if toolchain.registration_conflict(_gated36, repo):
+        HUB.log("[更新] 拒绝检查: 登记矛盾(名=%s, 仓库=%s)" % (_gated36 or "?", repo))
+        return {"error": toolchain.conflict_msg(_gated36)}
     # 对齐自证: 检查对象=当前激活变体(名字/目录/仓库/后端), 错配在日志里一眼可见
     HUB.log("[更新] 检查变体「%s」: 目录 %s，仓库 %s，后端 %s" % (active or "?", dir_ or "(未设置)", repo, backend))
     try:
@@ -1267,9 +1269,10 @@ def api_toolchain_update(body):
     if toolchain.apply_busy():
         return {"error": "已有 llama 更新在进行(单飞), 请等当前更新完成"}
     # 登记矛盾闸(层4½, 与检查更新同闸): 官方包不得作为 fork 家族变体的更新源
-    if toolchain.registration_conflict(active, repo):
-        HUB.log("[更新] 拒绝更新: 登记矛盾(名=%s, 仓库=%s)" % (active or "?", repo))
-        return {"error": toolchain.conflict_msg(active)}
+    _gated36 = v.get("Name") or active
+    if toolchain.registration_conflict(_gated36, repo):
+        HUB.log("[更新] 拒绝更新: 登记矛盾(名=%s, 仓库=%s)" % (_gated36 or "?", repo))
+        return {"error": toolchain.conflict_msg(_gated36)}
     # 变体目标闸(与 add_installed / apply_llama_update 同源): 内部工作目录/外部托管目录
     # 拒绝作为更新落点 —— 覆盖外部工具管理的后端即损坏, 提示切回自管变体
     foreign, why = toolchain.is_internal_or_foreign_dir(dir_)
