@@ -119,6 +119,9 @@ curl -s -H "X-Auth: $TOK" http://127.0.0.1:8788/api/job?id=1   # 任务模型轮
 - 下载加固(d227f3c):`.part` + 原子改名 + size ±1% 对账 + 磁盘预检(3×, ≥512MB)
   + 三镜像回退;安装后 **build 硬校验**(缺失/不一致按失败,PrismML 混源事故防护);
   PrismML tag(`bNNNNN-hex`)解析与后端限制提示。
+- **慢源闸门**(2026-11-29 提速同语义):开跑 8s 平均速度低于下限(默认 256KB/s,
+  `LLAMADSH_DL_MIN_SPEED` 可覆盖,0=关闸)或 10s 零字节 → 弃源换下一个;全部被闸拦下时
+  用实测最快的一源重试一次(不设闸,校验保留);在途下载 >1 时跳过闸门(并行分摊带宽测速失真)。
 
 ### Node 环境面板(`nodetool.py`,NodeSetup Linux 适配)
 - 检测:PATH/~/.nvm/fnm/volta/snap/env;安装:npmmirror → nodejs.org 的
@@ -146,6 +149,13 @@ curl -s -H "X-Auth: $TOK" http://127.0.0.1:8788/api/job?id=1   # 任务模型轮
   ≥0.2.1-alpha.1;invariants ≥0.2.0-rc.2)→ 修复只动 inject 数组内字符串;
   运行时 ctx.<服务> 访问用 JS 词法状态机(字符串/模板/注释不算命中,单遍扫描)判定
   后改名;全部先备份。
+- **上游改名引用审计+重放**(C# AuditPresetRenames/RepairPresetRenames 同语义,
+  2026-12-04 同步):DSH 上游删旧包发新包(preset 行 id 同步改)时,第三方插件文件里
+  仍写旧名的引用被审计出(preset 声明=阻断级 Error:该 preset 每次新建会话被拒
+  agent-preset/invalid)并可一键重放;闸门=「旧包已死且新包在盘」;跳过注释行/
+  补丁标记行/路径式引用/名字边界不成立的出现;修复前守恒校验(输出与输入只允许差在
+  token 替换上,违规即整文件回退不写盘——12-03 purge core.js 写坏事故的最后一道闸);
+  preset yaml 优先扫 + 600 文件封顶 + >8MB 跳过显式报。
 - 工程三件套(be42658/868253e):全部写回原子化(tmp+replace)、备份时间戳含毫秒、
   repair 入口先重审(陈旧快照防护)。
 - SemverUtil(完整 caret/tilde/x/比较符/AND/||/prerelease)+ 结构化插件审计
@@ -159,6 +169,34 @@ curl -s -H "X-Auth: $TOK" http://127.0.0.1:8788/api/job?id=1   # 任务模型轮
   (不限进程名);接管 PID 进程名校验(防复用误杀);退出即清采集态(防假在线
   冻结数据);`--port[= ]` 正则;分片家族按数量选择(868253e);fmt_cmd 按 schema
   对位;git 超时后 `.git/index.lock` 自清理(81cdb3b);进程树击杀前 start_time 复检。
+- **活体接管**(2026-12-04 同步,C# LiveTakeover 同决策表):DSH 在自己界面里重启
+  host/自更新换进程后,5s 健康对账发现端口属主已换人 → 后台单飞身份探针(进程名→
+  cmdline→HTTP 指纹,绝不在对账线程里同步探)→ 核实通过即重接(换 tracker/存状态/
+  接缝行,BootId 不变客户端日志游标自然续接);面板没账时的外部 DSH/llama 实例
+  同口径收编;llama 进程死亡收尾时端口上站着「另一个」llama-server 也直接接回。
+  抑制窗(停止 DSH 45s / 停止 llama 30s / 启动 15s)内一律不接 —— 收尾与接管不抢跑。
+  身份被拒过的 pid 只判一次(不反复探针)。
+- **接管日志续接**:DSH boot 日志路径按 uid 稳定,尾随从文件尾挂回(不重放历史);
+  llama 接管实例按方案里的 `--log-file` 从文件尾续(未配则如实说明无过程日志);
+  llama 启动器进程退出重接时不打断 `--log-file` 尾随。
+- **变体目标闸**(2026-12-03 同语义):启动器更新器内部目录(`~/.cache/llamadsh/updates`)
+  与外部工具托管目录(`~/.lmstudio/extensions/backends/*`)拒绝登记为变体、拒绝作为
+  更新落点(登记入口/更新入口/apply_llama_update 三层)——覆盖 LM Studio 管理的后端
+  即损坏。
+- **Web 就绪门控**(v1.4.5 WebReadyProbe 同语义):自动开浏览器前先 HTTP 探针
+  (任何应答含 401 = 就绪;node 启动横幅 ≠ host 就绪);20s 无应答放弃并说明。
+- **四级通知条**(v1.4.5 NoticeKind 同语义):info/success/warn/error(图标+配色+时长
+  8/10/18/25s),旧布尔调用点兼容。
+
+### llama 参数表(schema v13,2026-12-04 同步)
+- `webui/llama_params_default.yml`(内置层)与 `llama_params.yml`(程序旁层,随包发布)
+  对齐 Windows Resources/llama_params.yml v13:248 参数,对齐 llama-server
+  1.1.0-dev/build 12774 的 --help 全量比对(v13:新增 ple/moe-cache-cpu-share/
+  allow-unauthenticated-tools/ui-agent/connect/tts-lang 等;删除上游已移除的
+  fit-print/defrag-thold 与三条废弃墓碑;KV 量化改官方口径 f8_e4m3)。
+- 程序旁副本 schema 低于内置时自动升级(备份 `.bak`);Linux 启动链所需 role
+  (ngl/ctx_size/cache_type_*/cpu_moe/n_cpu_moe/ubatch_size/spec_type/port/threads)
+  全部在表。
 
 ### WebUI 重构(dc57df0/5778404/48a9a2f)
 - 左栏 0.73*:配置文件/方案/浏览器式三标签(运行环境/参数配置/命令预览)固定不滚;

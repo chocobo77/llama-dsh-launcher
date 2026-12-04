@@ -37,6 +37,34 @@ DEFAULT_REPO = "ggml-org/llama.cpp"
 UPDATE_TMP_ROOT = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")),
                                "llamadsh", "updates")
 
+# 外部工具托管目录标记(相对 ~): 这些目录里的后端由外部工具自己的界面管理
+_FOREIGN_DIR_MARKERS = (
+    os.path.join(".lmstudio", "extensions", "backends"),
+)
+
+
+def is_internal_or_foreign_dir(dir_):
+    """(True, 原因): 目录是启动器更新器的内部工作目录, 或外部工具(LM Studio)托管的后端目录。
+
+    这类目录不能作为变体登记/更新目标 —— 2026-12-03 Windows 变体污染事故: 中间目录/
+    托管目录被登记成变体且标官方仓库后, 任何一个都能被官方预编译包覆盖(覆盖 LM Studio
+    管理的后端即损坏)。Linux 侧没有全盘扫描面(变体只来自显式登记), 但同样的登记仍可能
+    被检索/手填带进来, 更新链在入口处把闸守住。"""
+    d = os.path.abspath(os.path.expanduser((dir_ or "").strip().strip('"')))
+    if not d:
+        return False, ""
+    tmp_root = os.path.abspath(UPDATE_TMP_ROOT)
+    if d == tmp_root or d.startswith(tmp_root + os.sep):
+        return True, ("启动器更新器的内部工作目录(%s) —— 更新完成后会被清理, "
+                      "不能作为变体/更新目标" % tmp_root)
+    home = os.path.expanduser("~")
+    for marker in _FOREIGN_DIR_MARKERS:
+        m = os.path.abspath(os.path.join(home, marker))
+        if d == m or d.startswith(m + os.sep):
+            return True, ("外部工具(LM Studio)托管的后端目录 —— 请在 LM Studio 内更新, "
+                          "启动器不应对它做预编译覆盖; 自管安装请在变体列表移除该登记")
+    return False, ""
+
 # 滚动扫描用严格形态: 纯 bNNNNN 或 内嵌build+hex短哈希(PrismML 形态) — d227f3c
 RE_TAG_STRICT = re.compile(r"^(?:b(\d+)$|^[A-Za-z0-9_-]*b(\d{3,})-[0-9a-fA-F]{6,}$)")
 RE_TAG_LOOSE = re.compile(r"^b(\d+)$", re.I)
@@ -643,9 +671,80 @@ def _sha256_file(path):
     return h.hexdigest()
 
 
+_DL_MIN_SPEED_DEFAULT = 262144  # 慢源闸门下限 256KB/s(2026-11-29 提速同语义)
+
+
+def _dl_min_speed_bps():
+    """慢源闸门下限(bytes/s): 默认 256KB/s; env LLAMADSH_DL_MIN_SPEED 可覆盖(0=关闸)。"""
+    raw = os.environ.get("LLAMADSH_DL_MIN_SPEED") or ""
+    try:
+        v = float(raw)
+        return v if v >= 0 else _DL_MIN_SPEED_DEFAULT
+    except ValueError:
+        return _DL_MIN_SPEED_DEFAULT
+
+
+class _DlGated(IOError):
+    """下载被慢源闸门拦下(区别于普通失败: 记录实测速度供"最快源重试"挑选)。"""
+
+    def __init__(self, msg, bps=0.0):
+        super().__init__(msg)
+        self.bps = bps
+
+
+def _dl_one(u, part, expected_size, expected_digest, timeout_secs, gate_enabled, floor):
+    """对单个源做一次完整下载尝试(含长度/哈希校验)。
+
+    慢源闸门(gate_enabled 时): 开跑 8s 平均速度低于下限, 或 10s 零字节
+    (卡死连接 socket 超时兜不到 —— read 不抛异常只是不来数据)→ 抛 _DlGated 弃源。
+    """
+    req = urllib.request.Request(u, headers=UA)
+    with urllib.request.urlopen(req, timeout=timeout_secs) as r, open(part, "wb") as f:
+        received = 0
+        t0 = time.time()
+        last_tick = t0
+        stall_bytes = -1
+        stall_since = t0
+        while True:
+            chunk = r.read(1024 * 256)
+            if not chunk:
+                break
+            f.write(chunk)
+            received += len(chunk)
+            now = time.time()
+            if now - last_tick >= 1.0:      # 约 1s 一次的闸门评估
+                if gate_enabled:
+                    elapsed = now - t0
+                    avg = received / max(elapsed, 0.001)
+                    if elapsed >= 8.0 and avg < floor:
+                        raise _DlGated("平均 %.2fMB/s 低于下限 %.2fMB/s"
+                                       % (avg / 1048576.0, floor / 1048576.0), avg)
+                    if received == stall_bytes and (now - stall_since) >= 10.0:
+                        raise _DlGated("已 10s 零字节", avg)
+                last_tick = now
+                if received != stall_bytes:
+                    stall_bytes = received
+                    stall_since = now
+    got = os.path.getsize(part)
+    if got < 1000000:
+        raise IOError("文件过小(%d B)" % got)
+    if expected_size > 0 and abs(got - expected_size) > expected_size * 0.01:
+        raise IOError("大小对账失败(得 %d, 期望 %d, 疑似镜像错误页/截断)" % (got, expected_size))
+    if expected_digest:
+        # GitHub asset digest(sha256:...)强校验: 镜像链任一环被篡改时体积对账挡不住等长内容
+        want = expected_digest[7:] if expected_digest.lower().startswith("sha256:") else expected_digest
+        got_hash = _sha256_file(part)
+        if got_hash != want.lower():
+            raise IOError("SHA-256 不匹配(得 %s… 期望 %s…, 镜像内容被替换?)" % (got_hash[:16], want[:16]))
+
+
 def download_asset(url, dest, expected_size=0, job_log=None, timeout_secs=1200, expected_digest=""):
     """直连 → 三镜像;.part 临时文件 + 原子改名;长度 <1MB 拒收;±1% 对账。
 
+    慢源闸门(2026-11-29 提速同语义): 开跑 8s 平均速度低于下限(默认 256KB/s,
+    env LLAMADSH_DL_MIN_SPEED 可覆盖, 0=关闸)或 10s 零字节 → 弃源换下一个;
+    全部被闸拦下时用实测最快的一源重试一次(不设闸, 校验保留)——保证有产出而非四连败。
+    在途下载 >1 时跳过闸门(带宽被并行下载分摊时测速失真, 防抖动)。
     摘要缺失 fail-closed: 产物随后会被直接执行, "只看体积"不构成完整性保证。
     应急覆盖: 环境变量 LLAMADSH_ALLOW_UNVERIFIED_UPDATE=1。
     """
@@ -658,35 +757,47 @@ def download_asset(url, dest, expected_size=0, job_log=None, timeout_secs=1200, 
     urls = _asset_candidates(url)
     part = dest + ".part"
     last = None
+    floor = _dl_min_speed_bps()
+    gate_enabled = _active_downloads <= 1 and floor > 0
+    gated_off = []
     for u in urls:
         try:
             if job_log:
                 job_log("下载: %s" % u)
-            req = urllib.request.Request(u, headers=UA)
-            with urllib.request.urlopen(req, timeout=timeout_secs) as r, open(part, "wb") as f:
-                while True:
-                    chunk = r.read(1024 * 256)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-            got = os.path.getsize(part)
-            if got < 1000000:
-                raise IOError("文件过小(%d B)" % got)
-            if expected_size > 0 and abs(got - expected_size) > expected_size * 0.01:
-                raise IOError("大小对账失败(得 %d, 期望 %d, 疑似镜像错误页/截断)" % (got, expected_size))
-            if expected_digest:
-                # GitHub asset digest(sha256:...)强校验: 镜像链任一环被篡改时体积对账挡不住等长内容
-                want = expected_digest[7:] if expected_digest.lower().startswith("sha256:") else expected_digest
-                got_hash = _sha256_file(part)
-                if got_hash != want.lower():
-                    raise IOError("SHA-256 不匹配(得 %s… 期望 %s…, 镜像内容被替换?)" % (got_hash[:16], want[:16]))
+            _dl_one(u, part, expected_size, expected_digest, timeout_secs, gate_enabled, floor)
             os.replace(part, dest)
             _mark_ok(_DL_STICKY, _DL_COOLDOWN, u, url)
             return dest
+        except _DlGated as g:
+            last = g
+            gated_off.append((u, g.bps))
+            if job_log:
+                job_log("下载被闸(%s): %s, 切换下一源" % (u.split("/")[2] if "/" in u else u, g))
+            try:
+                os.remove(part)
+            except OSError:
+                pass
         except Exception as ex:
             last = ex
             if job_log:
                 job_log("下载失败(%s): %s" % (u.split("/")[2] if "/" in u else u, ex))
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+    # 有源是被速度闸门拦下的: 用实测最快的一源无闸门重试(校验保留)
+    if gate_enabled and gated_off:
+        best = max(gated_off, key=lambda x: x[1])[0]
+        if job_log:
+            job_log("各源速度均未达标, 改用实测最快的 %s 重试(不再做速度闸门)"
+                    % (best.split("/")[2] if "/" in best else best))
+        try:
+            _dl_one(best, part, expected_size, expected_digest, timeout_secs, False, 0.0)
+            os.replace(part, dest)
+            _mark_ok(_DL_STICKY, _DL_COOLDOWN, best, url)
+            return dest
+        except Exception as ex:
+            last = ex
             try:
                 os.remove(part)
             except OSError:
@@ -881,6 +992,10 @@ def apply_llama_update(dir_, release, job_log=None, local_prefix=None):
     fork_prefix 不同即换来源, 拒绝覆盖(2026-11-29 prism 混装事故层3)。"""
     global _active_downloads
     dir_ = os.path.abspath(dir_)
+    # 变体目标闸(2026-12-03 同语义): 内部工作目录/外部托管目录拒绝作为更新落点
+    foreign, why_foreign = is_internal_or_foreign_dir(dir_)
+    if foreign:
+        return False, "拒绝把更新落进%s:\n  %s" % (why_foreign, dir_)
     block = lineage_check(dir_, release, local_prefix)
     if block:
         return False, block

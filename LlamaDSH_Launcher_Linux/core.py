@@ -22,6 +22,31 @@ import llapimon
 import monitor
 import procman
 import state
+import takeover
+
+
+def fake_proc(pid):
+    """接管的外部进程包装(仅用于 running 判断与 kill)。
+
+    原在 main.py(_fake_proc): 活体接管把它搬进 core, LlamaRunner 的退出重接/健康对账
+    收编都能在 core 内部直接构造。poll() 用 /proc 存活判断 —— Linux 进程对象没有
+    Windows 那种「句柄失效后读 Id 抛异常」的坑, 这正是退出路径安全性的来源。
+    """
+    class _FakeProc:
+        def __init__(self, pid_):
+            self.pid = int(pid_)
+
+        def poll(self):
+            return None if procman.alive(self.pid) else 0
+
+        def wait(self):
+            while procman.alive(self.pid):
+                time.sleep(1)
+            return 0
+
+        def kill(self):
+            procman.kill_process_tree(self.pid)
+    return _FakeProc(pid)
 
 def _private_tmp_ns():
     """DSH 的 boot/rebuild 日志与 rebuild 脚本不能再放 $TMPDIR 根下的固定名。
@@ -34,7 +59,9 @@ def _private_tmp_ns():
     链接被别人预置过就改用 mkdtemp 的不可预测名。跨账号读日志也一并断掉。
     """
     base = os.environ.get("TMPDIR", "/tmp")
-    d = os.path.join(base, "llamadsh-%d" % os.getuid())
+    # getattr 回退只为模块在非 POSIX 平台(Windows 上的 selftest)可导入; Linux 部署上
+    # uid 恒在, 私有命名空间的隔离语义完整保留, 不因此放宽任何东西
+    d = os.path.join(base, "llamadsh-%d" % getattr(os, "getuid", lambda: 0)())
     try:
         if os.path.islink(d):
             raise OSError("命名空间已被预置成符号链接")
@@ -207,6 +234,12 @@ class LlamaRunner:
         self.user_stopped = False
         self.mem_state = {"offloaded": 0, "total_layers": 0, "buffers": {}}
         self._pump_threads = []
+        # 活体接管(12-03 同语义): 收尾/启动抑制窗(与 LiveTakeover 决策表配套)。
+        # 窗口内健康对账不做收编/重接决策 —— 接管分支和停止流程抢跑就是互相踩。
+        self.takeover_suppress_until = 0.0
+        # 接管实例的过程日志续接源(--log-file): stdout 管道对外部进程不可得
+        self._file_tail_stop = threading.Event()
+        self._file_tail_path = None
 
     @property
     def running(self):
@@ -319,6 +352,7 @@ class LlamaRunner:
                            " 或再点一次「停止」重试")
         self.last_profile = profile
         self.user_stopped = False     # 新会话开始, 清掉上一次的"用户已停"
+        self.takeover_suppress_until = time.time() + 15.0  # 启动抑制窗: 对账收编别和 spawn 抢跑
         self.cache_port_from_profile(profile)
         if cmd_list is None:
             try:
@@ -387,12 +421,30 @@ class LlamaRunner:
             self.status = "running"
 
     def _wait_exit(self):
-        code = self.proc.wait()
+        p = self.proc
+        code = p.wait()
+        dead_pid = p.pid
         self.exit_code = code
         # 假在线冻结数据修复(4bf9416): 退出即清采集态,图表不吃冻结数据
         self.api.reset_log_machine()
         self.proc = None
+        # 活体重接(12-03 同语义): 死掉的 pid 不算数(它自己已经退出), 端口上站着
+        # 「另一个」核实过的 llama-server(外部工具拉起的新实例/用户手动重启)→ 不进收尾,
+        # 直接把新实例接进来, 面板与日志都不断档。
+        port = self.get_port() or 1234   # SafeLlamaPort 口径: 配置未就绪时兜自动发现端口
+        owner = None
+        try:
+            if port > 0:
+                owner = procman.find_process_by_port(port, name_filter=("llama-server",))
+        except Exception:
+            owner = None
+        if takeover.llama_should_retake_after_exit(dead_pid, owner, owner is not None):
+            self.hub.log("--- Llama 进程 %d 已退出(码 %s), 端口 %d 上有新实例, 活体接管 ---"
+                         % (dead_pid, code, port))
+            self.adopt_live(owner)
+            return
         state.clear_state_for("LlamaPid")
+        self._stop_file_tail()
         if self.user_stopped:
             # stop() 自己发的 SIGTERM: 退出码是 -15/-9, 不能走下面的"异常退出"分支,
             # 否则用户要的"停止"(含收尾/关服务)会被判成崩溃, 面板与日志一起误报。
@@ -405,8 +457,91 @@ class LlamaRunner:
             self.status = "stopped"
             self.hub.log("--- Llama 已退出 ---")
 
+    # ------------------------------------------------------ 活体接管 --
+    def adopt_live(self, pid, profile=None):
+        """把端口上核实过的 llama-server 接管进面板: 状态切换、采集基线归零、
+        日志按 --log-file 续接(stdout 管道对外部进程不可得, 如实告知)。
+
+        与 Windows AdoptLlamaLive 同语义; fake_proc 只提供 running 判断与 kill。
+        """
+        self.proc = fake_proc(pid)
+        self.exit_code = None
+        self.status = "taken_over"
+        self.user_stopped = False
+        self.api.reset_log_machine()   # 新实例的计数/时序基线归零: 旧采集机器状态续用会把"假在线"的旧数据冻进图表
+        self.hub.log("[接管] 检测到 llama-server(PID %d) 在端口 %d 运行(非本面板启动), "
+                     "已接管;「停止 Llama」可停它" % (pid, self.get_port() or 1234))
+        self.hub.log("── llama 接管 pid=%d: API 监测继续, 新实例采集基线已归零 ──" % pid)
+        lf = self._profile_log_file(profile or self.last_profile)
+        if lf:
+            self.start_file_tail(lf)
+            self.hub.log("[接管] 已挂 llama 日志尾随(从当前文件尾续): " + lf)
+        else:
+            self.hub.log("[接管] 未配 --log-file, 无过程日志(配 --log-file 可续接)", "WARN")
+        state.update_state(LlamaPid=pid)
+
+    def _profile_log_file(self, profile):
+        """方案里的 --log-file 值(接管日志续接源); 没配返回 None。"""
+        try:
+            defs = self.schema["defs"]
+            st = cmdline.ParamState(profile or {}, defs)
+            for d in defs:
+                if (d.get("flag") or "") in ("log-file", "logfile"):
+                    v = st.raw_value(d["flag"])
+                    if isinstance(v, str) and v.strip():
+                        return v.strip().strip('"')
+                    break
+        except Exception:
+            pass
+        return None
+
+    def start_file_tail(self, path):
+        """接管实例的过程日志续接: 从当前文件尾尾随(不重放历史)。
+
+        外部重启的 llama 只要仍写同一文件即无缝; 文件不存在时如实说, 不假装在续。
+        """
+        path = (path or "").strip().strip('"')
+        if not path or not os.path.isfile(path):
+            self.hub.log("[接管] 日志文件不存在, 无法尾随: %s" % (path or "(空)"), "WARN")
+            return
+        self._stop_file_tail()
+        self._file_tail_path = path
+        self._file_tail_stop.clear()
+        threading.Thread(target=self._file_tail_loop, daemon=True).start()
+
+    def _stop_file_tail(self):
+        self._file_tail_stop.set()
+        self._file_tail_path = None
+
+    def _file_tail_loop(self):
+        path = self._file_tail_path
+        try:
+            pos = os.path.getsize(path)
+        except OSError:
+            return
+        while not self._file_tail_stop.is_set() and self._file_tail_path == path:
+            try:
+                size = os.path.getsize(path)
+                if size < pos:
+                    pos = 0          # 截断/轮转: 从头再来
+                if size > pos:
+                    with open(path, "r", encoding="utf-8", errors="replace") as f:
+                        f.seek(pos)
+                        chunk = f.read()
+                    pos = f.tell()
+                    for ln in chunk.splitlines():
+                        if ln.strip():
+                            self.hub.log("[llama] " + ln)
+                            self.api.feed_log_line(ln)
+            except OSError:
+                pass
+            self._file_tail_stop.wait(0.4)
+
     # ------------------------------------------------------------ 停止 ------
     def stop(self):
+        # 收尾抑制窗(30s, 与 Windows 同值): 窗口内健康对账的收编分支一律不接,
+        # 否则"停止"和"接管"会在同一端口上抢跑 —— 停完立刻把刚杀掉端口的旧实例接回来。
+        self.takeover_suppress_until = time.time() + 30.0
         port = self.get_port()
         proc = self.proc  # 快照: _wait_exit 线程可能在两行之间把 self.proc 置 None
         if proc is not None:
@@ -439,6 +574,7 @@ class LlamaRunner:
         # stop_failed 不是 stopped: 进程还在。前端据此保持 Stop 可点、Start 禁用,
         # 日志与状态标签都要能看出"没停掉"(C# FinishStopLlama 的"仍在运行"同语义)。
         self.status = "stopped" if ok else "stop_failed"
+        self._stop_file_tail()   # 接管期挂的 --log-file 尾随随收尾一起断
         self.api.reset_log_machine()
         self.mem_state = {"offloaded": 0, "total_layers": 0, "buffers": {}}
         if not quiet:
@@ -467,8 +603,12 @@ class DshRunner:
         self.user_stopped = False
         self.last_profile = {}
         self._tailer_fh = None
+        self._tail_thread = None
         self._deadline = 0.0
         self._dsh_dir_cache = {"t": 0.0, "v": None}
+        # 活体接管(12-03 同语义): 收尾抑制窗 45s / 启动抑制窗 15s, api_health 的
+        # retake/adopt 决策在窗口内一律不接 —— 否则停止流程和接管分支抢跑。
+        self.takeover_suppress_until = 0.0
 
     def dsh_dir_of(self, profile):
         """DSH 目录: 面板字段优先; 没填时按更新器同一套**已知位置**找(60s 缓存)。
@@ -542,6 +682,7 @@ class DshRunner:
         if self.running:
             return False, "Already running"
         self.last_profile = profile
+        self.takeover_suppress_until = time.time() + 15.0  # 启动抑制窗: 对账收编别和 spawn 抢跑
         # 每次启动会话截断 boot log: append 模式下旧失败(ERR_MODULE_NOT_FOUND 等)
         # 会毒化后续所有尝试的快速失败判定
         try:
@@ -717,9 +858,21 @@ class DshRunner:
             self.hub.error_ex(ex, "DSH 启动失败")
             return False
 
-    def _start_tailer(self):
+    def _start_tailer(self, start_at_end=False):
+        self._stop_tailer()          # 已有尾随先停: 双尾随会把每行日志打两遍
         self.tailer_stop.clear()
-        threading.Thread(target=self._tail_loop, daemon=True).start()
+        self._tail_thread = threading.Thread(target=self._tail_loop, args=(start_at_end,), daemon=True)
+        self._tail_thread.start()
+
+    def _ensure_tailer_alive(self):
+        """接管续接兜底: 尾随若已停 → 从文件尾挂回(不重放历史, 与 Windows
+        StartDshLogTailer(startAtEnd) 同语义 —— 接缝行已标出边界, 重放历史只会把
+        旧日志整段刷进面板)。DSH 自主重启的新进程若与旧进程共用同一份重定向日志
+        (继承 fd 的形态), 正在跑的尾随本来就续接, 这里只兜「尾随线程已死」的那一半。
+        """
+        if self._tail_thread is not None and self._tail_thread.is_alive() and not self.tailer_stop.is_set():
+            return
+        self._start_tailer(start_at_end=True)
 
     def _stop_tailer(self):
         self.tailer_stop.set()
@@ -730,7 +883,9 @@ class DshRunner:
                 pass
             self._tailer_fh = None
 
-    def _tail_loop(self):
+    def _tail_loop(self, start_at_end=False):
+        # start_at_end(接管续接): 从当前文件尾起只看增量。文件路径按 uid 稳定
+        # (私有 tmp 命名空间), 启动器重启后的接管也由此续上同一份 boot 日志。
         pos = 0
         try:
             if os.path.exists(DSH_BOOT_LOG):
@@ -797,13 +952,40 @@ class DshRunner:
             self.verify_stop.wait(2.0)
 
     def attach(self, pid, log_prefix, save_state=True):
+        """接管/收编的统一落账: 换 tracker、写接缝行、尾随从文件尾挂回。
+
+        接缝行(── … ──)同时是面板日志的分界: BootId 不变时 agent 客户端的日志游标
+        自然续接(与 Windows FinishDshRetake 同语义)。
+        """
         self.tracker = procman.ProcessTracker(pid)
         self.status = "running"
         self.hub.log("%s (PID %d)" % (log_prefix, pid))
+        self.hub.log("── DSH 接管 pid=%d(%s): 控制续接 ──" % (pid, log_prefix))
+        self._ensure_tailer_alive()
         if save_state:
             state.update_state(DshPid=pid)
 
+    def retake_live(self, old_pid, new_pid):
+        """DSH 自主重启的活体重接落账(12-03 同语义): 换 tracker、存状态、写接缝。
+
+        BootId 不变 → agent 客户端的日志游标自然续接; 新旧进程共用同一份重定向
+        日志文件时, 尾随也自然续接(见 _ensure_tailer_alive)。"""
+        if self.tracker is None or self.tracker.pid != old_pid or not self.running:
+            return  # 状态已变(停止/又换人), 本次结论作废
+        self.tracker = procman.ProcessTracker(new_pid)
+        state.update_state(DshPid=new_pid, DshDir=self.last_profile.get("DshDir", ""))
+        self.hub.log("[接管] DSH 已自主重启 %d→%d, 进程控制续接" % (old_pid, new_pid))
+        self.hub.log("── DSH 进程已更替 %d→%d(活体接管) ──" % (old_pid, new_pid))
+        self._ensure_tailer_alive()
+
+    def adopt_external(self, pid, why):
+        """面板没账时的外部 DSH 收编(外部入口拉起的新实例; 与启动时接管同口径)。"""
+        self.attach(pid, "[接管] 检测到外部启动的 DSH(%s)" % why, save_state=True)
+
     def stop(self):
+        # 收尾抑制窗(45s, 与 Windows 同值): 窗口内健康对账的 retake/adopt 决策一律不接 ——
+        # "停止"还在收尾时把端口上的进程(甚至刚没杀掉的那个)接回来, 就是互相踩。
+        self.takeover_suppress_until = time.time() + 45.0
         self.verify_stop.set()
         self._stop_tailer()
         # PID 复用防线: tracker 带 StartTime, poll() 非 None 就说明这个 PID 已经不是

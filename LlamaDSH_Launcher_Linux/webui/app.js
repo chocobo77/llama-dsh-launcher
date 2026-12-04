@@ -97,17 +97,33 @@ const mEsc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;")
   .replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 
 /* ================================ 通知条 ================================= */
+/* 四级通知(v1.4.5 NoticeKind 同语义): info/success/warn/error。
+   第二参兼容旧布尔(true=error, false=info), 也接受级别字符串; 时长对齐 Windows
+   (info 8s / success 10s / warn 18s / error 25s) —— warn/error 不是"出错了"而是
+   "需要你看一眼", 停留时间必须够读完。 */
+const NOTICE_KINDS = {
+  info:    { icon: "·", cls: "",        ms: 8000 },
+  success: { icon: "✓", cls: "success", ms: 10000 },
+  warn:    { icon: "⚠", cls: "warn",    ms: 18000 },
+  error:   { icon: "✕", cls: "error",   ms: 25000 },
+};
 let noticeTimer = null;
-function showNotice(text, isError) {
+function showNotice(text, kind) {
+  let k = (kind === true) ? "error" : (kind === false || kind === undefined || kind === null) ? "info"
+        : (NOTICE_KINDS[kind] ? kind : "info");
   if (text === undefined || text === null || String(text).trim() === "") {
-    text = isError ? "(操作失败,详情见运行日志)" : "已完成";
+    text = k === "error" ? "(操作失败,详情见运行日志)" : "已完成";
   }
+  const def = NOTICE_KINDS[k];
   $("noticeText").textContent = String(text);
   const bar = $("noticeBar");
-  bar.classList.toggle("error", !!isError);
+  const icon = $("noticeIcon");
+  if (icon) icon.textContent = def.icon;
+  bar.classList.remove("success", "warn", "error");
+  if (def.cls) bar.classList.add(def.cls);
   bar.classList.add("show");
   clearTimeout(noticeTimer);
-  noticeTimer = setTimeout(() => bar.classList.remove("show"), isError ? 12000 : 8000);
+  noticeTimer = setTimeout(() => bar.classList.remove("show"), def.ms);
 }
 
 /* ============================ 目录/文件浏览 ============================= */
@@ -1270,7 +1286,7 @@ async function installVariantDialog() {
   const seen = new Set();
   const r = await pollJobInto(job.job, logEl, seen);
   await refreshVariants();
-  if (r.status === "done" && r.result?.ok) showNotice(String(r.result.msg).split("\n")[0]);
+  if (r.status === "done" && r.result?.ok) showNotice(String(r.result.msg).split("\n")[0], "success");
   else if (r.status !== "done") showNotice("变体安装失败", true);
 }
 
@@ -1309,7 +1325,7 @@ async function addInstalledVariantDialog() {
   if (r.error) { showNotice(r.error, true); return; }
   await refreshVariants();
   if (r.dir) { PROF.LlamaDir = r.dir; $("inLlamaDir").value = r.dir; }
-  showNotice(r.msg);
+  showNotice(r.msg, "success");
 }
 
 /* ============================ 启动/停止流程 ============================= */
@@ -1465,7 +1481,7 @@ async function checkUpdateLlama() {
     }
     return;
   }
-  if (r.up_to_date && !r.mismatch) { showNotice(`llama.cpp 已是最新(build ${r.local} ≥ ${r.latest})`); return; }
+  if (r.up_to_date && !r.mismatch) { showNotice(`llama.cpp 已是最新(build ${r.local} ≥ ${r.latest})`, "success"); return; }
   // git checkout(fork/自建): 预编译覆盖必然被后端拒绝, 直接给出正确路径, 不弹注定失败的确认框
   if (r.in_git_checkout) {
     logLine(`[更新] 变体「${r.variant ?? ""}」目录在 git checkout 里, 预编译包覆盖不适用(${r.dir})`);
@@ -1505,7 +1521,7 @@ async function checkUpdateDsh() {
     return;
   }
   if (r.behind === 0) { logLine("[更新] DSH 已是最新(branch " + r.branch + ")"); return; }
-  if (r.ahead > 0) { showNotice(`本地有 ${r.ahead} 个未推送提交,不自动更新;请先处理本地改动。`, true); return; }
+  if (r.ahead > 0) { showNotice(`本地有 ${r.ahead} 个未推送提交,不自动更新;请先处理本地改动。`, "warn"); return; }
   const v = await showModal({
     title: "DSH 更新",
     body: mEsc(`branch ${r.branch}:落后 ${r.behind} 个提交。\n\n执行 git pull --ff-only?(升级后可能需要"🔨 重建 DSH")`),

@@ -1,16 +1,19 @@
 # =====================================================================
 # LlamaDSH 启动器 · llama.cpp 启动参数配置（唯一升级入口）
 # 加载顺序: 内置默认 → 本文件(优先) → ~/.llamadsh/params_override.yml(差异覆盖)
-# 最后更新: 2026-11-04 (schema v11: 分组重排+对齐上游 master 增删) (基于 llama-server 0.7.0-dev / build 11680, commit b797b9ca8 的 --help 全量比对)
-# 比对结论: --help 共 332 个选项名(含别名)，本文件 241 个参数 + aliases 覆盖全部功能型选项；
-#           未覆盖的 26 个均为 CLI/元选项(help/version/completion-bash/list-devices/cache-list)、
-#           已移除参数的旧名(draft/draft-min/spec-ngram-*/…)与示例模型快捷方式(fim-*/gpt-oss-*/vision-gemma-*)。
+# 最后更新: 2026-11-30 (schema v13: 对齐 llama-server 1.1.0-dev / build 12774, commit 171527522 的 --help 全量比对; 上一轮 2026-11-04, b11680)
+# 比对结论: --help 共 343 个选项名(含别名与 --no-* 关闭旗标)，本文件参数 + aliases + offFlag 覆盖全部功能型选项；
+#           未覆盖的均为 CLI/元选项(help/version/completion-bash/list-devices/cache-list)、
+#           上游已标记移除的旧名(draft/draft-min/spec-ngram-size-*/…)与示例模型快捷方式(fim-*/gpt-oss-*/vision-gemma-*/embd-gemma-default)。
+# 本轮增删: 增 ple(=shard)/moe-cache-cpu-share/allow-unauthenticated-tools/media-allow-private-urls/
+#           ui-mcp-proxy-allow-private-urls/ui-agent/connect/connect-code/tts-lang/tts-voice；
+#           删 fit-print(上游移除)、defrag-thold 及三条废弃墓碑(verbose-prompt/no-display-prompt/system-prompt-file)。
 # 复核方法: llama-server.exe --help > help.txt，与本文件逐项 diff（flag + aliases 任一命中即视为已覆盖）。
 # 核心功能: 思考强度控制 (reasoning / reasoning-effort / reasoning-budget / reasoning-preserve)
 # =====================================================================
 meta:
-  schema: 12
-  adapt: "llama-server 0.7.0-dev (build 11680, b797b9ca8) 实测对齐 · schema v7（2026-10-22 全量比对 --help：332 个选项名 / 241 个参数，功能型选项无缺口；7 个 <0|1> 参数仍为 Combo、numa 无非法 disabled；<0|1> 裸旗标会 invalid stoul argument）；v10: 49 参数输入校验（数值边界/格式正则，启用且非空时触发）；v9: 因果/冲突/联动规则全量评审（requires+16 conflicts+14 implies/suggests，层级迁移 4 参数）"
+  schema: 13
+  adapt: "llama-server 1.1.0-dev (build 12774, 171527522) 实测对齐 · 2026-11-30 全量比对 --help（343 个选项名, 功能型选项无缺口）。v13: 新增 ple(=shard 分片)/moe-cache-cpu-share/allow-unauthenticated-tools/media-allow-private-urls/ui-mcp-proxy-allow-private-urls/ui-agent/connect/connect-code/tts-lang/tts-voice；删除上游已移除的 fit-print、defrag-thold 与三条废弃墓碑(verbose-prompt/no-display-prompt/system-prompt-file)；KV 量化选项改官方口径(新增 f8_e4m3=FP8, 移除主线不支持的 q6_0/tq3_0)；spec-type 新增 draft-dflash2/draft-lilicorr；spec-draft-* 补齐上游短别名(draft-p-min/model-draft/device-draft/*-draft 系)；默认值勘误: port 官方默认 9931、timeout 官方默认 3600、reasoning-preserve 官方默认开、mmproj-device 留空=跟随 --device"
   notes: >
     llama.cpp 更新时的维护方法（改完点启动器"⟳ 重载参数配置"即时生效）:
     1. 新增参数: 在 params 下加一条, 必填 flag/label/type/default/group
@@ -28,6 +31,11 @@ meta:
         spec 子参数的前置从"已启用"改为"spec-type != none"，勾选 none 同样视为关闭
     11. 【v4 层级】组内新增 subgroup 两级小节；移除 0.5.0 已删除参数:
         spec-draft-ctx-size / spec-draft-replace / verbose-prompt / no-display-prompt / system-prompt-file
+    12. 【v13/2026-11-30】--fit-print 已被上游移除（--fit 加载时直接打印显存估算），--defrag-thold
+        同期确认移除；KV 量化官方允许值加入 f8_e4m3(FP8, 1 字节, 需 Flash Attention)；
+        spec-type 官方新增 draft-dflash2 / draft-lilicorr（DFlash 二代与 LiliCorr 草稿）；
+        spec-draft-* 系列上游补了一批短别名（draft-p-min/model-draft/device-draft/cpu-*-draft/…），
+        全部收进各参数 aliases，旧 profile 键自动迁移
 
 groups:
   # 功能语义分类(不照搬官方 help 分节): 每个 top-level = 用户的一个意图
@@ -114,6 +122,17 @@ params:
       - hf-repo
       - hf-file
 
+  - flag: ple
+    subgroup: 模型来源
+    label: 附加 GGUF 分片
+    aliases: [shard]
+    type: String
+    default: ""
+    group: model
+    wide: true
+    advanced: true
+    tooltip: "模型的额外 GGUF 分片列表，逗号分隔（--ple，别名 --shard）。分片可放在任意位置（含不同盘符），与 --model 主文件共同拼出完整模型。适合把超出单盘/单文件限制的大模型拆开存放；分片不全时启动报缺张量。"
+
   - flag: load-mode
     subgroup: 显存适配与加载
     label: 模型加载模式
@@ -190,14 +209,6 @@ params:
   # ================================================================
   # KV 缓存
   # ================================================================
-  - flag: fit-print
-    subgroup: 显存适配与加载
-    label: Fit 打印显存估算
-    type: Combo
-    default: "on"
-    group: model
-    options: [on, off]
-    tooltip: "加载时是否打印预估显存占用明细(on/off)。与 --fit 配套, 排查显存适配问题时开启。"
   - flag: main-gpu
     subgroup: GPU 与多卡
     label: 主 GPU 编号
@@ -346,6 +357,20 @@ params:
     validate:
       min: 0
 
+  - flag: moe-cache-cpu-share
+    subgroup: 层卸载与 MoE
+    label: MoE 缓存未命中 CPU 份额
+    type: String
+    default: "0.0"
+    group: model
+    advanced: true
+    tooltip: "MoE GPU 缓存放不下的未命中专家，改由 CPU 直接计算的比例（0~1，官方默认 0.0=全部上传 GPU）。显存吃紧的 MoE 部署可调高，显存峰值更低但 CPU 参与计算更慢。仅 --moe-cache-mib > 0 时有意义。"
+    requires:
+      - {flag: moe-cache-mib, op: ">", value: "0"}
+    validate:
+      min: 0
+      max: 1
+
   - flag: lora
     subgroup: LoRA 与控制向量
     label: LoRA
@@ -468,6 +493,7 @@ params:
   - flag: predict
     subgroup: 上下文与批处理
     label: 最大生成 Token
+    aliases: [n-predict]
     type: String
     default: "-1"
     group: cache
@@ -492,8 +518,8 @@ params:
     default: "q8_0"
     group: cache
     enabled: true
-    options: [f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1, q6_0, tq3_0]
-    tooltip: "KV 缓存 K 分量的数据类型。官方支持：f32/f16/bf16/q8_0/q4_0/q4_1/iq4_nl/q5_0/q5_1（默认 f16）。低 bit 可大幅扩展上下文（配合 Hadamard 旋转质量提升）。q6_0 与 tq3_0(TurboQuant 3.5bit) 为实验性/视构建版本而定，官方主线暂不支持，请确认你的 llama.cpp 包含该类型。24GB 显卡跑 27B 推荐 q8_0 或 q4_0。"
+    options: [f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1]
+    tooltip: "KV 缓存 K 分量的数据类型。官方允许值：f32/f16/bf16/f8_e4m3(FP8, 1 字节, 需 Flash Attention)/q8_0/q4_0/q4_1/iq4_nl/q5_0/q5_1（官方默认 f16）。低 bit 可大幅扩展上下文（配合 Hadamard 旋转质量提升）。24GB 显卡跑 27B 推荐 q8_0 或 q4_0。"
 
   - flag: cache-type-v
     subgroup: KV 缓存与量化
@@ -503,18 +529,8 @@ params:
     default: "q8_0"
     group: cache
     enabled: true
-    options: [f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1, q6_0, tq3_0]
-    tooltip: "KV 缓存 V 分量的数据类型。V 对精度不如 K 敏感，可更激进压缩。官方支持：f32/f16/bf16/q8_0/q4_0/q4_1/iq4_nl/q5_0/q5_1（默认 f16）。默认 q8_0 为官方兼容且质量/空间均衡；q4_0 可进一步省显存；tq3_0(TurboQuant) 仅特定 fork 支持，官方主线会报错，请勿在官方版选用。"
-
-  - flag: defrag-thold
-    subgroup: KV 缓存与量化
-    label: KV 碎片整理阈值
-    type: String
-    default: ""
-    group: cache
-    advanced: true
-    deprecated: true
-    tooltip: "已废弃（DEPRECATED）：KV 缓存碎片整理阈值已被自动机制取代。留空即可，无需设置。"
+    options: [f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1]
+    tooltip: "KV 缓存 V 分量的数据类型。V 对精度不如 K 敏感，可更激进压缩。官方允许值同 Cache 类型 K（含 f8_e4m3=FP8, 需 Flash Attention；官方默认 f16）。默认 q8_0 为官方兼容且质量/空间均衡；q4_0 可进一步省显存。"
 
   - flag: cache-prompt
     subgroup: 会话缓存与检查点
@@ -880,6 +896,7 @@ params:
   - flag: verbose
     subgroup: 日志
     label: 详细日志 (Verbose)
+    aliases: [log-verbose]
     type: Bool
     default: "false"
     group: perf
@@ -925,6 +942,7 @@ params:
     group: perf
     advanced: true
     tooltip: "日志消息是否带前缀（--log-prefix / --no-log-prefix）。官方默认开启。"
+    offFlag: no-log-prefix
 
   - flag: log-timestamps
     subgroup: 日志
@@ -934,6 +952,7 @@ params:
     group: perf
     advanced: true
     tooltip: "日志消息是否带时间戳（--log-timestamps / --no-log-timestamps）。官方默认开启。"
+    offFlag: no-log-timestamps
 
   - flag: log-disable
     subgroup: 日志
@@ -1313,8 +1332,8 @@ params:
     group: spec
     enabled: true
     offValue: "none"
-    options: [none, draft-simple, draft-eagle3, draft-mtp, draft-dflash, draft-dspark, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, ngram-cache,"ngram-mod,draft-mtp"]
-    tooltip: "推测解码类型。none=禁用（默认，取消勾选本项等同设为 none）；draft-simple=简单外部草稿模型；draft-eagle3=EAGLE-3 草稿；draft-mtp=模型自带 MTP 层（Qwen3 推荐，可加速 2~3 倍）；draft-dflash/draft-dspark=DFlash 草稿（NVIDIA 系，需专用草稿 GGUF）；ngram-*=无草稿模型的 ngram 推测。draft-mtp 需模型自带 MTP 层（Qwen3 系列推荐，可加速 2~3 倍）。取消勾选本项即显式关闭推测解码。"
+    options: [none, draft-simple, draft-eagle3, draft-mtp, draft-dflash, draft-dflash2, draft-dspark, draft-lilicorr, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, ngram-cache,"ngram-mod,draft-mtp"]
+    tooltip: "推测解码类型（官方接受逗号分隔的组合列表）。none=禁用（默认，取消勾选本项等同设为 none）；draft-simple=简单外部草稿模型；draft-eagle3=EAGLE-3 草稿；draft-mtp=模型自带 MTP 层（Qwen3 推荐，可加速 2~3 倍）；draft-dflash/draft-dflash2=DFlash 草稿（NVIDIA 系，需专用草稿 GGUF）；draft-dspark=DSpark 草稿（草稿无置信度头，须把 spec-draft-p-min 留空/设 0）；draft-lilicorr=LiliCorr 草稿；ngram-*=无草稿模型的 ngram 推测。取消勾选本项即显式关闭推测解码。"
 
   - flag: spec-default
     subgroup: 类型与草稿
@@ -1355,16 +1374,18 @@ params:
   - flag: spec-draft-p-min
     subgroup: 类型与草稿
     label: 草稿接受阈值
+    aliases: [draft-p-min]
     type: String
     default: ""
     group: spec
     requires:
       - {flag: spec-type, op: "!=", value: none}
-    tooltip: "草稿 token 的最低接受概率。低于此值的草稿 token 被拒绝。默认 0.0（全部接受）。带宽受限时设为 0.60~0.75。"
+    tooltip: "草稿 token 的最低接受概率。低于此值的草稿 token 被拒绝。默认 0.0（全部接受）。⚠ DSpark 草稿没有置信度头，本项必须留空/设 0——设大于 0 会让投机解码初始化失败并静默降级（服务器日志报 \"DSpark draft has no confidence head: please set --spec-draft-p-min 0\"，表现为槽 speculative=false、草稿计数恒 0）。"
 
   - flag: spec-draft-p-split
     subgroup: 类型与草稿
     label: 草稿分割概率
+    aliases: [draft-p-split]
     type: String
     default: "0.10"
     group: spec
@@ -1376,6 +1397,7 @@ params:
   - flag: spec-draft-hf
     subgroup: 类型与草稿
     label: 草稿模型 HF 仓库
+    aliases: [hf-repo-draft]
     type: String
     default: ""
     group: spec
@@ -1383,11 +1405,12 @@ params:
     requires:
       - {flag: spec-type, op: "!=", value: none}
     advanced: true
-    tooltip: "从 Hugging Face 加载草稿模型，格式: user/model[:quant]。仅当 spec-type=draft 时使用。"
+    tooltip: "从 Hugging Face 加载草稿模型，格式: user/model[:quant]。仅当 spec-type=draft-simple 时使用。"
 
   - flag: spec-draft-model
     subgroup: 类型与草稿
     label: 草稿模型文件
+    aliases: [model-draft]
     type: String
     default: ""
     group: spec
@@ -1395,11 +1418,12 @@ params:
     requires:
       - {flag: spec-type, op: "!=", value: none}
     advanced: true
-    tooltip: "外部草稿模型文件路径。仅当 spec-type=draft 时使用。"
+    tooltip: "外部草稿模型文件路径。仅当 spec-type=draft-simple 时使用。"
 
   - flag: spec-draft-device
     subgroup: 类型与草稿
     label: 草稿设备列表
+    aliases: [device-draft]
     type: String
     default: ""
     group: spec
@@ -1414,6 +1438,7 @@ params:
   - flag: spec-draft-ngl
     subgroup: 类型与草稿
     label: 草稿 GPU 层数
+    aliases: [gpu-layers-draft, n-gpu-layers-draft]
     type: String
     default: "auto"
     group: spec
@@ -1468,16 +1493,16 @@ params:
     type: Combo
     default: "f16"
     group: spec
-    options: [f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1]
-    tooltip: "草稿模型的 KV 缓存 K 分量类型。草稿模型上下文小, 量化收益有限, 默认 f16 即可。"
+    options: [f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1]
+    tooltip: "草稿模型的 KV 缓存 K 分量类型。草稿模型上下文小, 量化收益有限, 默认 f16 即可。允许值同 Cache 类型 K（含 f8_e4m3=FP8）。"
   - flag: cache-type-v-draft
     subgroup: 类型与草稿
     label: 草稿 Cache 类型 V
     type: Combo
     default: "f16"
     group: spec
-    options: [f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1]
-    tooltip: "草稿模型的 KV 缓存 V 分量类型。草稿模型上下文小, 量化收益有限, 默认 f16 即可。"
+    options: [f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1]
+    tooltip: "草稿模型的 KV 缓存 V 分量类型。草稿模型上下文小, 量化收益有限, 默认 f16 即可。允许值同 Cache 类型 K。"
   - flag: spec-ngram-mod-n-min
     subgroup: ngram 推测
     label: ngram-mod 最小 token
@@ -1651,6 +1676,7 @@ params:
   - flag: spec-draft-threads-batch
     subgroup: 草稿模型资源
     label: 草稿批处理线程数
+    aliases: [threads-batch-draft]
     type: String
     default: ""
     group: spec
@@ -1662,6 +1688,7 @@ params:
   - flag: spec-draft-cpu-mask
     subgroup: 草稿模型资源
     label: 草稿 CPU 掩码
+    aliases: [cpu-mask-draft]
     type: String
     default: ""
     group: spec
@@ -1674,6 +1701,7 @@ params:
   - flag: spec-draft-cpu-range
     subgroup: 草稿模型资源
     label: 草稿 CPU 亲和性范围
+    aliases: [cpu-range-draft]
     type: String
     default: ""
     group: spec
@@ -1685,6 +1713,7 @@ params:
   - flag: spec-draft-cpu-strict
     subgroup: 草稿模型资源
     label: 草稿 CPU 严格模式
+    aliases: [cpu-strict-draft]
     type: Combo
     default: "0"
     options: ["0", "1"]
@@ -1697,6 +1726,7 @@ params:
   - flag: spec-draft-prio
     subgroup: 草稿模型资源
     label: 草稿进程优先级
+    aliases: [prio-draft]
     type: Combo
     default: "0"
     group: spec
@@ -1711,6 +1741,7 @@ params:
   - flag: spec-draft-poll
     subgroup: 草稿模型资源
     label: 草稿轮询模式
+    aliases: [poll-draft]
     type: Combo
     default: "0"
     options: ["0", "1"]
@@ -1723,6 +1754,7 @@ params:
   - flag: spec-draft-cpu-mask-batch
     subgroup: 草稿模型资源
     label: 草稿批处理 CPU 掩码
+    aliases: [cpu-mask-batch-draft]
     type: String
     default: ""
     group: spec
@@ -1735,6 +1767,7 @@ params:
   - flag: spec-draft-cpu-strict-batch
     subgroup: 草稿模型资源
     label: 草稿批处理严格 CPU
+    aliases: [cpu-strict-batch-draft]
     type: Combo
     default: "0"
     options: ["0", "1"]
@@ -1747,6 +1780,7 @@ params:
   - flag: spec-draft-prio-batch
     subgroup: 草稿模型资源
     label: 草稿批处理优先级
+    aliases: [prio-batch-draft]
     type: Combo
     default: "0"
     group: spec
@@ -1761,6 +1795,7 @@ params:
   - flag: spec-draft-poll-batch
     subgroup: 草稿模型资源
     label: 草稿批处理轮询模式
+    aliases: [poll-batch-draft]
     type: Combo
     default: "0"
     options: ["0", "1"]
@@ -1773,6 +1808,7 @@ params:
   - flag: spec-draft-override-tensor
     subgroup: 草稿模型资源
     label: 草稿张量缓冲区覆盖
+    aliases: [override-tensor-draft]
     type: String
     default: ""
     group: spec
@@ -1792,8 +1828,8 @@ params:
     requires:
       - {flag: spec-type, op: "!=", value: none}
     advanced: true
-    options: [f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1, q6_0, tq3_0]
-    tooltip: "草稿模型 KV 缓存 K 分量的数据类型。留空=使用官方默认 f16（草稿模型 KV 缓存不压缩）。q6_0/tq3_0 为实验性，主线暂不支持。"
+    options: [f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1]
+    tooltip: "草稿模型 KV 缓存 K 分量的数据类型。留空=使用官方默认 f16（草稿模型 KV 缓存不压缩）。"
 
   - flag: spec-draft-type-v
     subgroup: 草稿模型资源
@@ -1805,12 +1841,13 @@ params:
     requires:
       - {flag: spec-type, op: "!=", value: none}
     advanced: true
-    options: [f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1, q6_0, tq3_0]
-    tooltip: "草稿模型 KV 缓存 V 分量的数据类型。留空=使用官方默认 f16。q6_0/tq3_0 为实验性，主线暂不支持。"
+    options: [f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1]
+    tooltip: "草稿模型 KV 缓存 V 分量的数据类型。留空=使用官方默认 f16。"
 
   - flag: spec-draft-cpu-moe
     subgroup: 草稿模型资源
     label: 草稿 MoE 专家全CPU
+    aliases: [cpu-moe-draft]
     type: Bool
     default: "false"
     group: spec
@@ -1822,6 +1859,7 @@ params:
   - flag: spec-draft-n-cpu-moe
     subgroup: 草稿模型资源
     label: 草稿 MoE 专家 CPU 层数
+    aliases: [spec-draft-ncmoe, n-cpu-moe-draft]
     type: String
     default: ""
     group: spec
@@ -1966,9 +2004,9 @@ params:
     subgroup: 对话模板与思考
     label: 保留思考轨迹 (Reasoning Preserve)
     type: Bool
-    default: "false"
+    default: "true"
     group: dialog
-    tooltip: "【核心】保留完整历史中的思考轨迹（reasoning trace），而不仅是最后一条助手消息。仅兼容支持 supports_preserve_reasoning 的模板（如部分 z.ai 风格模板）。默认 false。"
+    tooltip: "【核心】保留完整历史中的思考轨迹（reasoning trace），而不仅是最后一条助手消息。官方默认开启。仅兼容支持 supports_preserve_reasoning 的模板（如部分 z.ai 风格模板）。"
     offFlag: no-reasoning-preserve
 
   - flag: reasoning
@@ -2062,11 +2100,11 @@ params:
     subgroup: 多模态
     label: 投影设备
     type: String
-    default: "auto"
+    default: ""
     group: dialog
     wide: true
     advanced: true
-    tooltip: "多模态投影仪使用的设备（none=不卸载，auto=自动，或指定设备序号）。默认 auto。"
+    tooltip: "多模态投影仪使用的设备（none=不卸载）。留空=跟随 --device（官方默认）。"
     validate:
       regex: '^[A-Za-z0-9\-_,]+$'
 
@@ -2135,12 +2173,40 @@ params:
     advanced: true
     tooltip: "包含 ffmpeg/ffprobe 的目录路径。留空=自动搜索 PATH。"
 
+  - flag: tts-lang
+    subgroup: 多模态
+    label: TTS 语言
+    type: String
+    default: ""
+    group: dialog
+    advanced: true
+    tooltip: "语音生成的语言（ISO 639-1，如 zh/en），配合支持 TTS 的多模态模型。用法见上游 docs/multimodal/tts.md。"
+
+  - flag: tts-voice
+    subgroup: 多模态
+    label: TTS 音色
+    type: String
+    default: ""
+    group: dialog
+    advanced: true
+    tooltip: "语音生成的音色（依模型而定），配合支持 TTS 的多模态模型。用法见上游 docs/multimodal/tts.md。"
+
+  - flag: media-allow-private-urls
+    subgroup: 多模态
+    label: 允许私有地址媒体
+    type: Bool
+    default: "false"
+    group: dialog
+    advanced: true
+    tooltip: "允许 image_url 等媒体 URL 指向本机/内网地址（官方默认只允许公网地址，防 SSRF）。使用内网图床/自建媒体服务时开启，注意暴露风险。"
+
   # ================================================================
   # 并行与序列
   # ================================================================
   - flag: embedding
     subgroup: 嵌入与重排
     label: 启用 Embedding
+    aliases: [embeddings]
     type: Bool
     default: "false"
     group: dialog
@@ -2170,6 +2236,7 @@ params:
   - flag: rerank
     subgroup: 嵌入与重排
     label: 启用 Rerank
+    aliases: [reranking]
     type: Bool
     default: "false"
     group: dialog
@@ -2194,6 +2261,15 @@ params:
     group: dialog
     advanced: true
     tooltip: "启用 CORS 代理和全部内置工具（--agent）。请勿在不可信环境开启！开启后出于安全原因会把 cors-origins 限制为 localhost。默认关闭。"
+
+  - flag: ui-agent
+    subgroup: 工具与 MCP
+    label: WebUI Agent 模式
+    type: Bool
+    default: "false"
+    group: dialog
+    advanced: true
+    tooltip: "在 WebUI(Llama Chat) 中开启 Agent 模式，但服务端不启用任何工具——工具在浏览器内执行、MCP 服务器由浏览器自行访问（官方默认关闭）。--agent/--tools/--ui-mcp-proxy 会一并开启 WebUI 的 Agent 模式，无需重复设置。"
 
   - flag: tools-runtime
     subgroup: 工具与 MCP
@@ -2233,7 +2309,7 @@ params:
     default: "127.0.0.1"
     group: net
     enabled: true
-    tooltip: "监听 IP 地址。127.0.0.1 仅本机可访问；0.0.0.0 允许局域网访问（注意安全风险）。也支持 UNIX socket 路径（以 .sock 结尾）。建议：本地使用保持 127.0.0.1。"
+    tooltip: "监听 IP 地址，可逗号分隔多个（IPv6 场景 :: 只绑 IPv6）。127.0.0.1 仅本机可访问；0.0.0.0 允许局域网访问（注意安全风险）。也支持 UNIX socket 路径（以 .sock 结尾）。建议：本地使用保持 127.0.0.1。"
 
   - flag: port
     subgroup: 监听与超时
@@ -2243,7 +2319,7 @@ params:
     default: "1234"
     group: net
     enabled: true
-    tooltip: "HTTP 监听端口，范围 1-65535。llama-server 默认 8080，此启动器默认 1234 以避免与其他服务冲突。"
+    tooltip: "HTTP 监听端口，范围 1-65535。llama-server 官方默认 9931，此启动器默认 1234 以避免与其他服务冲突。"
     validate:
       min: 1
       max: 65535
@@ -2255,7 +2331,7 @@ params:
     default: "600"
     group: net
     enabled: true
-    tooltip: "llama-server 读写超时（秒）。超时后断开空闲连接。长文本生成建议 >=300s，多轮对话建议 600s。设为 0 表示永不超时。"
+    tooltip: "llama-server 读写超时（秒，官方默认 3600）。超时后断开空闲连接。长文本生成建议 >=300s，多轮对话建议 600s。设为 0 表示永不超时。"
     validate:
       min: 0
 
@@ -2289,6 +2365,15 @@ params:
     tooltip: "从文件读取 API 密钥，每行一个，# 开头为注释。与 api-key 二选一或互补。"
     conflicts:
       - api-key
+
+  - flag: allow-unauthenticated-tools
+    subgroup: 鉴权与 API
+    label: 免鉴权工具调用
+    type: Bool
+    default: "false"
+    group: net
+    advanced: true
+    tooltip: "服务绑定在非回环地址且未设 API 密钥时，仍允许调用内置工具/MCP 服务器/MCP 代理（官方默认禁止）。仅限完全可信的内网；暴露公网绝不可开。"
 
   - flag: ssl-key-file
     subgroup: 鉴权与 API
@@ -2436,6 +2521,7 @@ params:
   - flag: ui
     subgroup: Web UI 与静态资源
     label: 启用 Web UI
+    aliases: [webui]
     type: Bool
     default: "true"
     group: net
@@ -2455,6 +2541,7 @@ params:
   - flag: ui-config
     subgroup: Web UI 与静态资源
     label: WebUI 默认配置
+    aliases: [webui-config]
     type: String
     default: ""
     group: net
@@ -2465,6 +2552,7 @@ params:
   - flag: ui-config-file
     subgroup: Web UI 与静态资源
     label: WebUI 配置文件
+    aliases: [webui-config-file]
     type: String
     default: ""
     group: net
@@ -2480,7 +2568,18 @@ params:
     group: net
     advanced: true
     aliases: [webui-mcp-proxy]
-    tooltip: "实验性：启用 MCP CORS 代理，让 WebUI 从浏览器访问远程 MCP 服务器。请勿在不可信环境中开启。旧参数名 --webui-mcp / --webui-mcp-proxy 已统一为 --ui-mcp-proxy。"
+    tooltip: "实验性：启用 MCP CORS 代理，让 WebUI 从浏览器访问远程 MCP 服务器。请勿在不可信环境中开启。旧参数名 --webui-mcp / --webui-mcp-proxy 已统一为 --ui-mcp-proxy。默认只放行公网地址，内网 MCP 需配合「MCP 代理放行内网」。"
+
+  - flag: ui-mcp-proxy-allow-private-urls
+    subgroup: Web UI 与静态资源
+    label: MCP 代理放行内网
+    type: Bool
+    default: "false"
+    group: net
+    advanced: true
+    tooltip: "允许 WebUI 的 MCP CORS 代理访问本机/内网地址的 MCP 服务器（官方默认只放行公网）。能访问代理的人就能借此触达你的内网，仅限完全可信网络。需先启用「WebUI MCP 代理」。"
+    requires:
+      - {flag: ui-mcp-proxy, op: enabled}
 
   # ================================================================
   # 2026-10-16 增补：llama-server 0.7.0-dev (b11675) --help 新增参数
@@ -2549,20 +2648,6 @@ params:
     validate:
       min: -1
 
-  - flag: system-prompt-file
-    subgroup: 服务管理
-    deprecated: true
-    label: 系统提示文件
-    type: String
-    default: ""
-    group: net
-    hidden: true
-    deprecated: true
-    tooltip: "已废弃：llama-server 不支持 --system-prompt-file（该参数仅 llama-cli 等可用，已从 server 参数中排除）。如需固定系统提示，请在调用方注入 system 消息。"
-
-  # ================================================================
-  # 性能与内存
-  # ================================================================
   - flag: metrics
     subgroup: 服务管理
     label: 启用 Metrics
@@ -2594,6 +2679,28 @@ params:
     validate:
       min: -1
 
+  - flag: connect
+    subgroup: 服务管理
+    label: P2P 隧道 (实验性)
+    type: Bool
+    default: "false"
+    group: net
+    advanced: true
+    tooltip: "用 llama-connect 为服务器建立点对点隧道（实验性），无需公网 IP/端口转发即可远程访问自己的服务。默认关闭。"
+
+  - flag: connect-code
+    subgroup: 服务管理
+    label: 隧道配对码
+    type: String
+    default: ""
+    group: net
+    advanced: true
+    tooltip: "手动指定 --connect 隧道的 40 字符配对码（官方默认每次启动自动生成新码）。仅在需要固定码复用/自建中转时设置。"
+    requires:
+      - {flag: connect, op: enabled}
+    validate:
+      regex: '^[A-Za-z0-9]{0,40}$'
+
   - flag: props
     subgroup: 服务管理
     label: 启用属性修改
@@ -2612,27 +2719,3 @@ params:
     wide: true
     advanced: true
     tooltip: "保存 slot KV 缓存的路径。默认禁用。用于持久化缓存，加速重启后的恢复。"
-
-  - flag: verbose-prompt
-    subgroup: 已废弃
-    deprecated: true
-    label: 详细 Prompt
-    type: Bool
-    default: "false"
-    group: net
-    advanced: true
-    hidden: true
-    deprecated: true
-    tooltip: "已废弃：llama-server 不支持 --verbose-prompt（已从 server 参数移除）。调试模板请改用 --log-prompts-dir 或日志详细度。"
-
-  - flag: no-display-prompt
-    subgroup: 已废弃
-    deprecated: true
-    label: 不显示 Prompt
-    type: Bool
-    default: "false"
-    group: net
-    advanced: true
-    hidden: true
-    deprecated: true
-    tooltip: "已废弃：llama-server 不支持 --no-display-prompt（该参数仅 completion/cli 等工具可用）。隐私敏感场景请关闭 Web UI 或自行处理日志。"

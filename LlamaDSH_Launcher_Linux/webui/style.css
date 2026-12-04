@@ -343,7 +343,13 @@ fieldset.runctl legend { color: var(--bright); font-weight: 700; padding: 0 8px;
   padding: 8px 14px; display: none; align-items: center; gap: 12px; z-index: 99;
   max-width: 70%; box-shadow: 0 4px 16px rgba(0,0,0,.4); }
 #noticeBar.show { display: flex; }
+#noticeBar.success { border-color: var(--ok); }
+#noticeBar.warn { border-color: var(--warn); }
 #noticeBar.error { border-color: var(--err); }
+#noticeIcon { flex: none; color: var(--accent); font-weight: 700; }
+#noticeBar.success #noticeIcon { color: var(--ok); }
+#noticeBar.warn #noticeIcon { color: var(--warn); }
+#noticeBar.error #noticeIcon { color: var(--err); }
 #noticeText { color: var(--text); white-space: pre-wrap; word-break: break-all; }
 #noticeClose { background: transparent; border: none; color: var(--muted); padding: 0 2px; }
 

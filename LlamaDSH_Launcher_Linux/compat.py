@@ -19,9 +19,23 @@ import tempfile
 import yaml
 
 import procman
+import pluginrename
 
 DSH_PORT = 3080
 PATCH_ALIASES = {"code-runtime": "ptc-runtime", "code-runtime-worker-thread": "ptc-runtime"}
+# 已知 DSH 包改名(C# DshCompatService.PackageRenames 同表): (旧引用片段, 新引用片段,
+# 旧完整包名, 新完整包名)。片段同时覆盖 preset 行 id(tool-executor-ptc)与包名短尾
+# (dsh-tool-executor-ptc)。与 PATCH_ALIASES 的区别: 那张表改的是启动器自己的补丁层,
+# 这里改的是第三方插件的文件。
+PACKAGE_RENAMES = [
+    ("tool-executor-ptc", "tool-registry-ptc",
+     "@deepseek-ai/dsh-tool-executor-ptc", "@deepseek-ai/dsh-tool-registry-ptc"),
+]
+# 改名引用扫描的文本扩展名: preset 声明 + 插件自己的运行时代码与 TS 真源。
+# 不含 .json —— package.json 里的死依赖声明归「死依赖清理」管, 两处都写会互相打架。
+_RENAME_SCAN_EXT = {".yml", ".yaml", ".js", ".cjs", ".mjs", ".ts", ".mts", ".cts"}
+_RENAME_SCAN_MAX_FILES = 600      # 封顶时 preset 声明(yaml)排最前 —— 阻断级 Error 只可能来自那一两个文件
+_RENAME_SCAN_MAX_BYTES = 8000000  # >8MB 文本文件跳过但必须显式报(漏报阻断项不能是静默的)
 # DSH 自带的 bundle,不清理
 BUILTIN_BUNDLES = {"@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", "@deepseek-ai/dsh-headless",
                    "@deepseek-ai/dsh-acp-app", "@deepseek-ai/dsh-sdk-app", "@deepseek-ai/dsh-sdk-minimal",
@@ -75,9 +89,12 @@ def _backup(path):
 
 
 def write_file_atomic(path, content):
-    """tmp + os.replace 原子写: 进程被杀/断电不留截断文件(be42658)。"""
+    """tmp + os.replace 原子写: 进程被杀/断电不留截断文件(be42658)。
+
+    newline="": 内容按原样落盘, 不做换行翻译 —— 改名重放要保 CRLF/LF 原形态,
+    文本层按字节保真的前提下 I/O 层归一化就是静默改写。"""
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
         f.write(content)
     os.replace(tmp, path)
 
@@ -501,6 +518,12 @@ def audit(dsh_dir, log, include_dump=True):
     else:
         it("ok", "插件 %d 个, 状态正常" % len(plugins))
 
+    # ---- 上游改名引用节(C# AuditPresetRenames: 第三方插件文件里的 preset 行 id / 包名) ----
+    try:
+        _audit_preset_renames(dsh_dir, plugins, it, fixables)
+    except Exception as _rex:
+        it("warn", "改名引用审计失败(%s: %s) —— 本次无法核对改名引用" % (type(_rex).__name__, _rex))
+
     # ---- 豁免节(C# ScanStaleExemptions: 不再安装/版本列表不含当前 DSH 版本 → 陈旧) ----
     _sec["v"] = "豁免"
     _compat_p = os.path.join(profile_dir(), "compatibility.json")
@@ -543,6 +566,124 @@ def audit(dsh_dir, log, include_dump=True):
                                            "fixables": len(fixables), "unreadable": len(unreadable)}}
 
 
+def _enumerate_rename_scan_files(plugin_dir, max_files=_RENAME_SCAN_MAX_FILES):
+    """列插件目录里可能引用 DSH 包名的文本文件。
+
+    跳过 node_modules/隐藏目录/.bak-* 备份/超大文件; 封顶时把 preset 声明(yaml)排到
+    最前 —— 阻断级 Error 只可能来自那一两个文件, 排在几百个 js 之后整条漏报。
+    返回 (files, capped, oversized): 后两者必须让调用方能报出来, 漏报不能是静默的。
+    """
+    preset_decl, code_files = [], []
+    oversized = 0
+    for root, dirs, files in os.walk(plugin_dir):
+        dirs[:] = [d for d in dirs
+                   if not d.startswith(".") and d != "node_modules"]
+        for fn in files:
+            fp = os.path.join(root, fn)
+            if ".bak-" in fn:
+                continue
+            if os.path.splitext(fn)[1].lower() not in _RENAME_SCAN_EXT:
+                continue
+            try:
+                if os.path.getsize(fp) > _RENAME_SCAN_MAX_BYTES:
+                    oversized += 1
+                    continue
+            except OSError:
+                continue
+            if os.path.splitext(fn)[1].lower() in (".yml", ".yaml"):
+                preset_decl.append(fp)   # preset 声明文件里的旧名是真正的阻断项
+            else:
+                code_files.append(fp)
+    files = preset_decl[:max_files]
+    if len(files) < max_files:
+        files += code_files[:max_files - len(files)]
+    capped = len(files) < len(preset_decl) + len(code_files)
+    return files, capped, oversized
+
+
+def _audit_preset_renames(dsh_dir, plugins, it, fixables):
+    """审计插件文本里对「已被上游改名的 DSH 包」的引用(C# AuditPresetRenames 同语义)。
+
+    闸门是「旧包已死 且 新包已在盘上/源码树里」—— 老 DSH 上旧引用本来就是对的, 不能误改。
+    只算生效的声明与代码: 注释行跳过(pluginrename.is_prose_line), 否则上游 preset 自己的
+    说明注释会让本机已经修好的插件永远挂着一条 Error(实测 liangshen 的
+    agent.cordis.yml:13/220 与 tool-catalog.mjs:14/851 全是注释)。
+    审计与修复共用 pluginrename.rename 同一份规则, 报告处数与实际改处数不会分叉。
+    必须每次重扫: 插件更新、重装、从插件环境备份快照恢复都会把改名重放冲掉。
+    """
+    if not dsh_dir or not os.path.isdir(dsh_dir) or not plugins:
+        return
+    total = 0
+    capped_names = []
+    oversized_total = 0
+    for old_token, new_token, old_pkg, new_pkg in PACKAGE_RENAMES:
+        try:
+            old_dead = is_dsh_package_dead(old_pkg, dsh_dir, profile_dir())
+            new_dead = is_dsh_package_dead(new_pkg, dsh_dir, profile_dir())
+        except Exception:
+            continue  # 闸门判定跑不成就不放行改写: 宁可漏报也不能误改
+        if not old_dead or new_dead:
+            continue  # 旧包还在(旧 DSH), 或新包还没出现(改名未落地) → 现有引用是对的
+        for row in plugins:
+            if not row.get("installed") or not row.get("dir") or not os.path.isdir(row["dir"]):
+                continue
+            files, capped, oversized = _enumerate_rename_scan_files(row["dir"])
+            oversized_total += oversized
+            if capped and row["name"] not in capped_names:
+                capped_names.append(row["name"])
+            fixes = []
+            preset_hit = False
+            plugin_hits = 0
+            for fp in files:
+                try:
+                    # newline="": 通用换行会把 CRLF 折成 LF, 重放写回就丢了原文件的
+                    # 换行形态 —— 纯文本层(pluginrename)按字节保真, I/O 层不许偷偷归一化
+                    with open(fp, encoding="utf-8", errors="replace", newline="") as fh:
+                        text = fh.read()
+                except OSError:
+                    continue
+                _, n = pluginrename.rename(text, fp, old_token, new_token)
+                if n == 0:
+                    continue
+                preset = os.path.splitext(fp)[1].lower() in (".yml", ".yaml")
+                preset_hit = preset_hit or preset
+                plugin_hits += n
+                fixes.append({"kind": "plugin_rename", "plugin": row["name"], "file": fp,
+                              "old": old_token, "new": new_token, "hits": n, "preset": preset})
+            if not fixes:
+                continue
+            fixables.extend(fixes)
+            total += plugin_hits
+            try:
+                shown = "、".join(os.path.relpath(f["file"], row["dir"]).replace("\\", "/")
+                                  for f in fixes[:6])
+            except ValueError:
+                shown = "、".join(os.path.basename(f["file"]) for f in fixes[:6])
+            if preset_hit:
+                it("error", "改名引用: %s 的 %d 个文件里仍写旧名 %s(共 %d 处:%s) —— "
+                            "preset 声明里的这一行不会分纤维, 该 preset 每次新建会话都被拒"
+                            "(agent-preset/invalid: %s: never started); 可修复:重放为 %s"
+                   % (row["name"], len(fixes), old_token, plugin_hits, shown, old_token, new_token))
+            else:
+                it("warn", "改名引用: %s 的 %d 个文件里仍写旧名 %s(共 %d 处:%s) —— "
+                           "只有运行时代码里的旧行 id 比较不再命中(相关开关静默失效, 不阻断启动); "
+                           "可修复:重放为 %s"
+                   % (row["name"], len(fixes), old_token, plugin_hits, shown, new_token))
+            it("info", "…「%s/…」这种路径式引用刻意不改: 那是插件给别的包打补丁的入口路径, "
+                       "改名等于把补丁指向另一个包; 只计算真正生效的代码/preset 声明"
+                       "(注释与文档文字里的旧名不算)" % old_token)
+    if capped_names:
+        it("warn", "改名引用扫描封顶(%d 文件/插件, preset 声明已优先纳入): %s —— "
+                   "仍可能有未覆盖的文件" % (_RENAME_SCAN_MAX_FILES, "、".join(capped_names[:6])))
+    if oversized_total:
+        it("warn", "改名引用扫描跳过 >8MB 文本文件 %d 个" % oversized_total)
+    if total:
+        it("warn", "上游改名引用检查: 待重放 %d 处(插件更新/重装/插件环境快照恢复都会冲掉重放, "
+                   "故每次审计重扫)" % total)
+    else:
+        it("ok", "上游改名引用检查: 0 处待重放")
+
+
 def repair(dsh_dir, report, log):
     """执行可修复项;全部先备份再写。返回修复计数。
     868253e: 传入的 report 可能是确认框前的陈旧快照,入口先重审一次,
@@ -556,6 +697,7 @@ def repair(dsh_dir, report, log):
         # 已经消失的项被再改写), 而日志上只剩"已修复 N 项", 看不出这次修的不是现状。
         log("[兼容] ⚠ 修复前重审失败(%s: %s), 本次按弹窗时的旧清单修复; "
             "结束后请重新审计一次" % (type(ex).__name__, ex))
+    _ren_done = {"v": False}   # plugin_rename 按文件聚合一次性处理, 后续同 kind 条目跳过
     for f in report.get("fixables", []):
         kind = f["kind"]
         try:
@@ -763,9 +905,72 @@ def repair(dsh_dir, report, log):
                 write_file_atomic(f["path"], json.dumps(doc, indent=2, ensure_ascii=False))
                 log("[兼容] 已清空 dsh-market disabled(%d 条,备份 %s)" % (f.get("count", 0), bak))
                 fixed += 1
+            elif kind == "plugin_rename":
+                # 改名引用重放(第三方插件文件): 首个条目触发按文件聚合的完整处理
+                # (守恒校验失败即整文件回退不写盘 —— 12-03 事故的最后一道闸)。
+                if _ren_done["v"]:
+                    continue
+                _ren_done["v"] = True
+                files_w, _chg, _fail = _repair_preset_renames(report, log)
+                fixed += files_w   # 只有真写盘才计数, 汇总口径不虚报
         except Exception as ex:
             log("[兼容] 修复项 %s 执行失败: %s" % (kind, ex))
     return fixed
+
+
+def _repair_preset_renames(report, log):
+    """改名引用重放(C# RepairPresetRenames 同语义): 按文件聚合, 逐条重放。
+
+    每条重放后做守恒校验 —— 输出与输入只允许差在 token 替换上; 违规即整文件回退
+    不写盘(12-03 purge core.js 被写成 305KB 垂直垃圾的事故 —— 有这道闸时最坏是
+    拒绝写盘, 不是插件静默写死)。只有真写盘才计入改写数, 汇总口径不虚报。
+    """
+    groups = {}
+    for f in report.get("fixables", []):
+        if f.get("kind") == "plugin_rename":
+            groups.setdefault(f["file"], []).append(f)
+    if not groups:
+        return 0, 0, 0
+    files_w = changed_total = failed_n = 0
+    for path, group in groups.items():
+        try:
+            if not os.path.isfile(path) or os.path.getsize(path) > _RENAME_SCAN_MAX_BYTES:
+                failed_n += 1
+                continue
+            with open(path, encoding="utf-8", errors="replace", newline="") as fh:
+                original = fh.read()
+            text = original
+            file_changed = 0
+            violated = False
+            for fix in group:
+                before = text
+                text, n = pluginrename.rename(text, path, fix["old"], fix["new"])
+                if not pluginrename.verify_replacement(before, text, fix["old"], fix["new"]):
+                    text = original
+                    failed_n += 1
+                    violated = True
+                    log("[兼容修复] ⚠ 改名重放守恒校验失败(输出差异超出 token 替换), 该文件不写盘: %s" % path)
+                    break
+                file_changed += n
+            if violated or text == original:
+                continue  # 已被上游或上次重放改好(含校验失败回退的文件)
+            bak = _backup(path)
+            if not bak:
+                failed_n += 1
+                log("[兼容修复] ⚠ 备份失败, 未写盘: %s" % path)
+                continue
+            write_file_atomic(path, text)
+            files_w += 1
+            changed_total += file_changed
+            log("[兼容修复] 改名引用已重放: %s(%s → %s, 备份 %s)"
+                % (path, group[0]["old"], group[0]["new"], os.path.basename(bak)))
+        except Exception as ex:
+            failed_n += 1
+            log("[兼容修复] 改名引用重放失败: %s —— %s" % (path, ex))
+    if files_w or failed_n:
+        log("[兼容修复] 改名引用重放: 改写 %d 个文件(处理 %d 处)%s; 改前已备份 .bak-compat-*"
+            % (files_w, changed_total, ("，失败 %d 个" % failed_n) if failed_n else ""))
+    return files_w, changed_total, failed_n
 
 
 def plugin_check(dsh_dir, log):

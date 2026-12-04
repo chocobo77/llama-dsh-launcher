@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Linux 版回归自检(376 项): 同步批次 + 历轮真实 bug 的断言, 失败即非零退出。
+"""Linux 版回归自检(530+ 项): 同步批次 + 历轮真实 bug 的断言, 失败即非零退出。
 
 跑法: python3 selftest.py   (托盘/服务在跑时会额外做活体宿主侧协议探针,
      未运行则打印 SKIP 而不是失败)
@@ -405,14 +405,17 @@ except ImportError:
     print("SKIP PNG 解码逐像素比对(无 python3-gi)")
 
 # 按名查找必须在"干净 HOME"下也命中(子进程才反映默认主题搜索路径)
-probe = _sp.run(["python3", "-I", "-c",
+probe = _sp.run([sys.executable, "-I", "-c",
                  "import gi,sys;gi.require_version('Gtk','3.0');from gi.repository import Gtk;"
                  "t=Gtk.IconTheme.get_default();"
                  "i=t.lookup_icon('llamadsh-launcher',22,Gtk.IconLookupFlags.GENERIC_FALLBACK);"
                  "print(i.get_filename() if i else 'NONE')"],
                 env=dict(os.environ, HOME=fake), capture_output=True, text=True, timeout=60)
-check("默认主题按 IconName 查找命中(22px→32x32)",
-      "llamadsh-launcher.png" in probe.stdout, probe.stdout.strip() + probe.stderr[-200:])
+if "No module named" in probe.stderr and "gi" in probe.stderr:
+    print("SKIP 默认主题按 IconName 查找(子解释器无 python3-gi)")
+else:
+    check("默认主题按 IconName 查找命中(22px→32x32)",
+          "llamadsh-launcher.png" in probe.stdout, probe.stdout.strip() + probe.stderr[-200:])
 
 # --------------------------------------------------------- 按钮禁用态 CSS ---
 css = open(os.path.join(APP, "webui", "style.css"), encoding="utf-8").read()
@@ -5044,6 +5047,145 @@ try:
 except Exception as _c32_ex:
     check("§32 启动顺序/脱敏/输出/profile 整节能跑完(不半途崩)", False,
           "%s: %s" % (type(_c32_ex).__name__, _c32_ex))
+
+# ============================================================ §33 改名引用重放 ==
+# 第三方插件文件里「DSH 上游包改名」的重放规则(pluginrename, C# DshPluginRename 同表)。
+# 12-02/12-03 purge core.js 写坏事故回归: 两行命中之间夹无命中行时, C# 旧实现把无命中行
+# 攒进共享 StringBuilder 且从不清空, 下一个命中行把「文件前段副本+自己」整行写出
+# (305,903 B / 第 3145 行 112,155 字符垃圾 / 行数不变), 插件直接 SyntaxError。
+# Python 端字符串不可变、逐行替换无共享缓冲, 但守恒校验(verify_replacement)作为
+# 修复路径最后一道闸必须两边同口径 —— 用例与 Windows SmokeTests 完全同一套。
+import pluginrename
+
+_OLD33, _NEW33 = "tool-executor-ptc", "tool-registry-ptc"
+
+_yml33 = ("rows:\r\n  - id: " + _OLD33 + "\r\n"
+          '    package: "@deepseek-ai/dsh-' + _OLD33 + '"\r\n  - id: ptc-runtime\r\n')
+_r33, _n33 = pluginrename.rename(_yml33, "agent.cordis.yml", _OLD33, _NEW33)
+check("§33 preset 行 id + 包名各改一处", _n33 == 2, "n=%d" % _n33)
+check("§33 行 id 已改名", ("  - id: " + _NEW33) in _r33, _r33)
+check("§33 包名同步改名(dsh- 前缀由子串命中保留)", ("@deepseek-ai/dsh-" + _NEW33) in _r33)
+check("§33 无关行不动(ptc-runtime)", ("  - id: ptc-runtime") in _r33)
+check("§33 全文不再有旧名", _OLD33 not in _r33, _r33)
+check("§33 CRLF 与行尾原样保留", "\r\n" in _r33 and _r33.endswith("ptc-runtime\r\n"),
+      _r33.replace("\r", "<CR>").replace("\n", "<LF>"))
+_r33b, _n33b = pluginrename.rename(_r33, "agent.cordis.yml", _OLD33, _NEW33)
+check("§33 重放后再跑 0 命中(幂等)", _n33b == 0, "n=%d" % _n33b)
+check("§33 0 命中返回原串对象(调用方据此不写盘)", _r33b is _r33)
+# 上游 preset 的说明注释里本来就写着旧行名: 整行注释不算命中, 否则修好的插件永远挂 Error
+_com33 = "# 上游把 " + _OLD33 + " 改名\r\n  - id: " + _OLD33 + " # 原名 " + _OLD33 + "\r\n"
+_r33c, _n33c = pluginrename.rename(_com33, "agent.cordis.yml", _OLD33, _NEW33)
+check("§33 yaml 整行注释不算命中且原样保留", _r33c.startswith("# 上游把 " + _OLD33 + " 改名\r\n"),
+      _r33c.replace("\r", "<CR>"))
+check("§33 真声明带尾注仍改(尾注里的旧名一并跟上)",
+      _n33c == 2 and ("  - id: " + _NEW33 + " # 原名 " + _NEW33) in _r33c, "n=%d" % _n33c)
+_js33 = ("// the " + _OLD33 + " row is toggled here\nconst k = \"" + _OLD33 + "\";\n"
+         "/* " + _OLD33 + " */\n * " + _OLD33 + "\n")
+_r33d, _n33d = pluginrename.rename(_js33, "tool-catalog.mjs", _OLD33, _NEW33)
+check("§33 js/ts 只有生效代码算命中", _n33d == 1 and ('const k = "' + _NEW33 + '";') in _r33d,
+      "n=%d | %s" % (_n33d, _r33d))
+check("§33 行注释/块注释/JSDoc 文字原样不动",
+      ("// the " + _OLD33 + " row is toggled here") in _r33d
+      and ("/* " + _OLD33 + " */") in _r33d and (" * " + _OLD33) in _r33d, _r33d)
+# 工补丁的说明行会引用旧名: 跳过含标记的行, 规则才幂等(该行不是注释开头, 注释规则挡不住)
+_pat33 = ('const k = 1; // [llamadsh-compat] 上游把 ' + _OLD33 + ' 改名为 ' + _NEW33 + '\n'
+          'if (row === "' + _OLD33 + '") return;\n')
+_r33e, _n33e = pluginrename.rename(_pat33, "index.js", _OLD33, _NEW33)
+check("§33 含补丁标记的行不动", ("// [llamadsh-compat] 上游把 " + _OLD33) in _r33e, _r33e)
+check("§33 同文件其余行仍重放", _n33e == 1 and ('if (row === "' + _NEW33 + '")') in _r33e, "n=%d" % _n33e)
+# 路径式用法是插件给「别人家的包」打补丁的入口路径, 改名等于把补丁指向另一个包 → 刻意不动
+_path33 = "const t = require('@deepseek-ai/dsh-" + _OLD33 + "/lib/index.js');"
+_r33f, _n33f = pluginrename.rename(_path33, "core.js", _OLD33, _NEW33)
+check("§33 紧跟 / 的路径式用法不动", _n33f == 0 and _r33f is _path33, "n=%d" % _n33f)
+_twice33 = "a " + _OLD33 + " b " + _OLD33 + " c"
+_r33g, _n33g = pluginrename.rename(_twice33, "x.ts", _OLD33, _NEW33)
+check("§33 一行多处全改", _n33g == 2 and _OLD33 not in _r33g, "n=%d" % _n33g)
+check("§33 无尾换行的文本不新增换行", not _r33g.endswith("\n"), _r33g)
+_r33h, _n33h = pluginrename.rename("# " + _OLD33, "notes.txt", _OLD33, _NEW33)
+check("§33 未知扩展名不认注释(宁多报不漏报)", _r33h == "# " + _NEW33 and _n33h == 1, "n=%d" % _n33h)
+_r33i, _n33i = pluginrename.rename("", "a.yml", _OLD33, _NEW33)
+check("§33 空文本原样返回且不抛", _r33i == "" and _n33i == 0)
+_r33j, _n33j = pluginrename.rename(_twice33, "a.ts", _OLD33, _OLD33)
+check("§33 新旧同名不改写", _r33j is _twice33 and _n33j == 0)
+# 名字边界: 旧名只是更长标识符的一段时不是同一个名字, 不能顺手改掉别家包
+_for33 = 'const p = "@acme/some-' + _OLD33 + '";\nconst q = "my' + _OLD33 + '";\n'
+_r33k, _n33k = pluginrename.rename(_for33, "index.js", _OLD33, _NEW33)
+check("§33 第三方包名以旧名收尾不误改", _n33k == 0 and _r33k is _for33, "n=%d" % _n33k)
+_lng33 = ('const v = "' + _OLD33 + '-v2";\nconst w = "@scope/dsh-' + _OLD33
+          + '";\nconst u = "' + _OLD33 + '";\n')
+_r33l, _n33l = pluginrename.rename(_lng33, "index.ts", _OLD33, _NEW33)
+check("§33 紧跟 - 的更长 id 不改(宁可少改)", ('"' + _OLD33 + '-v2"') in _r33l, _r33l)
+check("§33 无作用域的 dsh- 包名仍改", ("@scope/dsh-" + _NEW33) in _r33l and ('"' + _NEW33 + '";') in _r33l, _r33l)
+check("§33 边界规则只挡真正越界处", _n33l == 2, "n=%d" % _n33l)
+_at33 = _OLD33 + " 出现在行首\n"
+_r33m, _n33m = pluginrename.rename(_at33, "a.yml", _OLD33, _NEW33)
+check("§33 行首的旧名改(左边界=行首也合法)", _n33m == 1 and _r33m.startswith(_NEW33 + " 出现在行首"), "n=%d" % _n33m)
+# 12-02/12-03 事故主回归: 命中行之间夹无命中行
+_sp33 = ("line1 nohit\r\nline2 " + _OLD33 + " hit\r\nline3 nohit\r\n"
+         "line4 " + _OLD33 + " hit\r\nline5 nohit\r\n")
+_r33n, _n33n = pluginrename.rename(_sp33, "core.js", _OLD33, _NEW33)
+_a33 = _sp33.split("\n")
+_b33 = _r33n.split("\n")
+check("§33 命中间夹无命中行: 行数守恒", len(_b33) == len(_a33), "%d->%d" % (len(_a33), len(_b33)))
+check("§33 命中间夹无命中行: 命中数正确", _n33n == 2, "n=%d" % _n33n)
+check("§33 命中间夹无命中行: 无命中行逐字节原样",
+      _b33[0] == _a33[0] and _b33[2] == _a33[2] and _b33[4] == _a33[4] and _r33n.endswith("\r\n"),
+      _r33n.replace("\r", "<CR>").replace("\n", "<LF>"))
+check("§33 命中间夹无命中行: 命中行只差 token",
+      _b33[1] == "line2 " + _NEW33 + " hit\r" and _b33[3] == "line4 " + _NEW33 + " hit\r",
+      _r33n.replace("\r", "<CR>").replace("\n", "<LF>"))
+_r33o, _n33o = pluginrename.rename(_r33n, "core.js", _OLD33, _NEW33)
+check("§33 命中间夹无命中行: 重放幂等(0 命中返回原串对象)", _r33o is _r33n and _n33o == 0, "n=%d" % _n33o)
+# 写前守恒校验(修复路径的最后一道闸): 输出只允许差在 token 替换上
+check("§33 守恒校验: 正常替换放行", pluginrename.verify_replacement(_sp33, _r33n, _OLD33, _NEW33))
+_cor33 = ("line1 nohit\r\nline2 " + _NEW33 + " hit\r\nline3 nohit\r\n"
+          "line1 nohit\rline4 " + _NEW33 + " hit\r\nline5 nohit\r\n")  # 旧 bug 形态: 前段副本塞进命中行, 行内裸 CR
+check("§33 守恒校验: 前段副本式写坏被拒",
+      not pluginrename.verify_replacement(_sp33, _cor33, _OLD33, _NEW33))
+check("§33 守恒校验: 行数变化被拒",
+      not pluginrename.verify_replacement(_sp33, _sp33 + "extra\r\n", _OLD33, _NEW33))
+check("§33 守恒校验: 空入参被拒",
+      (not pluginrename.verify_replacement(None, _r33n, _OLD33, _NEW33))
+      and (not pluginrename.verify_replacement(_sp33, _r33n, "", _NEW33)))
+check("§33 守恒校验: 被跳过的路径式出现两侧对称放行",
+      pluginrename.verify_replacement(
+          "require('@deepseek-ai/dsh-" + _OLD33 + "/lib')\r\nrow==" + _OLD33 + "\r\n",
+          "require('@deepseek-ai/dsh-" + _OLD33 + "/lib')\r\nrow==" + _NEW33 + "\r\n", _OLD33, _NEW33))
+
+# ============================================================ §34 活体接管决策 ==
+# 12-03 同语义(C# LiveTakeover): DSH 内自主重启后端口属主换人, 停止按钮对着旧 pid 就是
+# 「丢失进程控制」。决策口径: 身份没核实不接 + 停止抑制窗口不接 + 同一 pid 不动 ——
+# 停止按钮连着 kill_process_tree, 决策错就是误杀。用例与 Windows SmokeTests 同一套。
+import takeover as _tk34
+
+check("§34 retake: 换人+核实+非抑制",
+      _tk34.dsh_should_retake(tracker_alive=True, tracked_pid=100, port_owner_pid=200,
+                              port_owner_verified=True, suppressed=False))
+check("§34 retake: 同 pid 不动", not _tk34.dsh_should_retake(True, 100, 100, True, False))
+check("§34 retake: 身份未核实不接", not _tk34.dsh_should_retake(True, 100, 200, False, False))
+check("§34 retake: 抑制窗不接", not _tk34.dsh_should_retake(True, 100, 200, True, True))
+check("§34 retake: 跟踪对象已死不接", not _tk34.dsh_should_retake(False, 100, 200, True, False))
+check("§34 adopt: 无账+壳没起+核实",
+      _tk34.dsh_should_adopt_external(True, False, False, 200, True))
+check("§34 adopt: 壳在跑不收(壳自己管 host, 收编搞乱停止语义)",
+      not _tk34.dsh_should_adopt_external(True, True, False, 200, True))
+check("§34 adopt: 抑制窗不收", not _tk34.dsh_should_adopt_external(True, False, True, 200, True))
+check("§34 adopt: 有账不收", not _tk34.dsh_should_adopt_external(False, False, False, 200, True))
+check("§34 adopt: 未核实不收", not _tk34.dsh_should_adopt_external(True, False, False, 200, False))
+check("§34 llama adopt: 无账+非抑制+端口属主是 llama-server",
+      _tk34.llama_should_adopt(True, False, 300, True))
+check("§34 llama adopt: 抑制窗不接", not _tk34.llama_should_adopt(True, True, 300, True))
+check("§34 llama adopt: 非 llama-server 不接", not _tk34.llama_should_adopt(True, False, 300, False))
+check("§34 llama retake-after-exit: 死 pid 不算数, 端口上站着另一个 llama-server",
+      _tk34.llama_should_retake_after_exit(400, 300, True))
+check("§34 llama retake-after-exit: 同 pid(它自己退出后端口空)不接",
+      not _tk34.llama_should_retake_after_exit(300, 300, True))
+check("§34 llama retake-after-exit: 端口无属主不接", not _tk34.llama_should_retake_after_exit(400, None, False))
+# fake_proc: 接管包装的 poll/kill 走 /proc, 不做真实进程操作
+_fp34 = core.fake_proc(os.getpid())
+check("§34 fake_proc: 活进程 poll()=None(仍活)", _fp34.poll() is None)
+_fp34d = core.fake_proc(2 ** 22)   # 不存在的 pid
+check("§34 fake_proc: 死 pid poll() 非 None", _fp34d.poll() is not None)
 
 shutil.rmtree(_SELFTEST_HOME, ignore_errors=True)
 shutil.rmtree(_tmp, ignore_errors=True)

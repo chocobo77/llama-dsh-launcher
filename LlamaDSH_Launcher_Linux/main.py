@@ -36,6 +36,7 @@ if lineage.reset_if_sudo():
 
 import applog
 import compat
+import takeover
 import core
 import procman
 import monitor
@@ -306,20 +307,8 @@ def procman_find_orphans(dsh_dir):
 
 
 def _fake_proc(pid):
-    """接管的外部进程包装(仅用于 running 判断与 kill)。"""
-    class FakeProc:
-        def __init__(self, pid):
-            self.pid = int(pid)
-        def poll(self):
-            return None if procman_alive(self.pid) else 0
-        def wait(self):
-            while procman_alive(self.pid):
-                time.sleep(1)
-            return 0
-        def kill(self):
-            import procman as _p
-            _p.kill_process_tree(self.pid)
-    return FakeProc(pid)
+    """接管的外部进程包装(仅用于 running 判断与 kill)。活体接管后与 core 共用一份实现。"""
+    return core.fake_proc(pid)
 
 
 # ----------------------------------------------------------------- API ------
@@ -416,15 +405,20 @@ def api_llama_stop(_):
 
 
 # 界面就绪自动开一次浏览器(与 Windows TryAutoOpenWeb 同语义): 手动启动链置位,
-# 5s 健康对账看到 DSH running 时交系统浏览器; 接管/恢复场景不置位不弹。
+# 5s 健康对账看到 DSH running 且 **HTTP 探针有应答**时交系统浏览器; 接管/恢复场景不置位不弹。
+# 探针门控(v1.4.5 WebReadyProbe 同语义): node 进程在 ≠ host 就绪 —— 启动横幅打出来到
+# 端口真正监听之间还有一段, 提前弹浏览器只会在用户面前开一个"无法访问"的标签页。
+# 任何 HTTP 应答(含 401)都算就绪: 401 只是没有令牌, host 早已在应答。
 _dsh_auto_open_pending = False
+_dsh_auto_open_tries = 0      # 探针等待轮数: 4 轮 ×5s ≈ 20s 仍无应答就放弃(与 Windows 20s 一致)
 
 
 def api_dsh_start(body):
-    global _dsh_auto_open_pending
+    global _dsh_auto_open_pending, _dsh_auto_open_tries
     prof = _resolve_profile(body)
     sync_active_profile()
     _dsh_auto_open_pending = True
+    _dsh_auto_open_tries = 0
     res = DSH.start(prof)
     if isinstance(res, dict) and res.get("need_rebuild"):
         return {"need_rebuild": res}
@@ -434,9 +428,10 @@ def api_dsh_start(body):
 
 def api_dsh_start_inner(body):
     """跳过重建提示后直接启动(用户在重建询问里选"否"时走这里)。"""
-    global _dsh_auto_open_pending
+    global _dsh_auto_open_pending, _dsh_auto_open_tries
     prof = body.get("profile") or {}
     _dsh_auto_open_pending = True
+    _dsh_auto_open_tries = 0
     DSH.retries_left = max(DSH.retries_left, 1)
     res = DSH._prepare_then_start(prof)
     if isinstance(res, dict):  # 理论不会再要重建;防循环直接启动
@@ -447,12 +442,13 @@ def api_dsh_start_inner(body):
 
 
 def api_dsh_rebuild_and_start(body):
-    global _dsh_auto_open_pending
+    global _dsh_auto_open_pending, _dsh_auto_open_tries
     prof = body.get("profile") or {}
     def on_done(ok):
-        global _dsh_auto_open_pending
+        global _dsh_auto_open_pending, _dsh_auto_open_tries
         if ok:
             _dsh_auto_open_pending = True  # 重建收尾的自动启动同样算手动启动链
+            _dsh_auto_open_tries = 0
             DSH._prepare_then_start(prof)
     ok, msg = DSH.rebuild(prof, on_done)
     return {"ok": ok, "error": msg}
@@ -1140,6 +1136,11 @@ def api_toolchain_add_installed(body):
     name = (body.get("name") or "").strip()
     if not dir_ or not name:
         return {"error": "目录与名称都要填"}
+    # 变体目标闸(2026-12-03 同语义): 内部工作目录/外部托管目录不登记 ——
+    # 登记成变体后任何一个都能被官方预编译包覆盖(覆盖 LM Studio 管理的后端即损坏)
+    foreign, why = toolchain.is_internal_or_foreign_dir(dir_)
+    if foreign:
+        return {"error": "拒绝登记该目录: %s\n  %s" % (dir_, why)}
     if not toolchain.find_llama_server_exe(dir_):
         return {"error": "所选目录下没有 llama-server.exe(也找过 bin、build/bin 等常见子目录)。\n"
                          "请确认这是解压后的 llama.cpp 程序目录。"}
@@ -1247,6 +1248,12 @@ def api_toolchain_update(body):
     dir_ = v.get("Dir") or prof.get("LlamaDir") or ""
     if not dir_:
         return {"error": "未设置 llama.cpp 目录"}
+    # 变体目标闸(与 add_installed / apply_llama_update 同源): 内部工作目录/外部托管目录
+    # 拒绝作为更新落点 —— 覆盖外部工具管理的后端即损坏, 提示切回自管变体
+    foreign, why = toolchain.is_internal_or_foreign_dir(dir_)
+    if foreign:
+        HUB.log("[更新] 拒绝更新目标: %s —— %s" % (dir_, why))
+        return {"error": "变体「%s」的目录不能作为更新目标: %s\n  %s" % (active or "?", dir_, why)}
     # 与检查更新同源的拒绝: git checkout(fork/自建)不进下载任务, 文案与 apply_llama_update 一致
     git_root = toolchain.inside_git_checkout(dir_)
     if git_root:
@@ -1390,9 +1397,12 @@ def api_plugins_open_dir(body):
 
 
 def api_health(_):
-    """HealthCheck(5s):接管/短命进程的存活对账。"""
+    """HealthCheck(5s):接管/短命进程的存活对账 + 活体接管(12-03 同语义)。"""
     if LLAMA.status in ("running", "starting", "taken_over") and LLAMA.proc and LLAMA.proc.poll() is not None:
         LLAMA.status = "failed"
+    # 活体接管①: 跟踪对象活着但 3080 属主已换人 = DSH 内自主重启/自更新。
+    # 停止按钮对着旧 pid 就是"丢失进程控制" —— 后台核实身份后把新 pid 接进来。
+    _live_takeover_dsh(retake_phase=True)
     # DSH 是分离会话启动的, **没有** exit 观察线程(C# 靠 PumpProcessStreams→OnDshDone):
     # 它自己崩掉/被外部杀掉后, status 会永远停在"运行中" —— 面板假在线, 且
     # _dsh_running_guard 从此永久拒绝所有插件操作。这里按 5s 一次把状态落回。
@@ -1404,14 +1414,145 @@ def api_health(_):
         state.clear_state_for("DshPid")
         HUB.log("--- DSH 进程已不在(非启动器停止), 状态已回落; 若不是您手动关掉的, "
                 "请看 DSH 日志确认崩溃原因 ---")
-    # 就绪自动开一次浏览器(启动命令带 --no-open, 由面板掌握这次打开; Windows TryAutoOpenWeb 同语义)
-    global _dsh_auto_open_pending
+    # 活体接管②: 面板没账时, 端口上的外部 DSH / llama 实例收编(放在回落之后:
+    # 本轮刚判"跟踪对象已死"的, 同一轮就能把端口上的新实例接上, 不用再等 5s)。
+    _live_takeover_dsh(retake_phase=False)
+    _live_takeover_llama()
+    # 就绪自动开一次浏览器(启动命令带 --no-open, 由面板掌握这次打开; Windows TryAutoOpenWeb 同语义)。
+    # v1.4.5 WebReadyProbe 门控: 进程在 ≠ host 就绪, HTTP 有应答(含 401)才开 ——
+    # 提前弹出的只会是"无法访问"的标签页。20s 仍无应答则放弃并说明(不静默永挂)。
+    global _dsh_auto_open_pending, _dsh_auto_open_tries
     if _dsh_auto_open_pending and DSH.status.startswith("running") and DSH.running:
-        _dsh_auto_open_pending = False
-        url = "http://127.0.0.1:%d" % DSH_PORT
-        opened = _open_external(url)
-        HUB.log("[DSH] 就绪, %s系统浏览器: %s" % ("已打开" if opened else "尝试打开", url))
+        if _dsh_web_ready_probe() is True:
+            _dsh_auto_open_pending = False
+            _dsh_auto_open_tries = 0
+            url = "http://127.0.0.1:%d" % DSH_PORT
+            opened = _open_external(url)
+            HUB.log("[DSH] 就绪, %s系统浏览器: %s" % ("已打开" if opened else "尝试打开", url))
+        else:
+            _dsh_auto_open_tries += 1
+            if _dsh_auto_open_tries >= 4:   # 5s×4 ≈ 20s
+                _dsh_auto_open_pending = False
+                _dsh_auto_open_tries = 0
+                HUB.log("[DSH] 进程在运行但 web 迟迟未应答(20s), 已取消自动打开; "
+                        "可手动访问 http://127.0.0.1:%d" % DSH_PORT, "WARN")
     return {"ok": True}
+
+
+def _dsh_web_ready_probe(timeout=1.2):
+    """DSH web 就绪探针(v1.4.5 WebReadyProbe 同语义): True=就绪 / False=未就绪。
+
+    任何 HTTP 应答(含 401)都算就绪 —— 401 只是没有令牌, host 早已在应答;
+    连不上/超时 = 未就绪。异常一律按未就绪(宁可晚一拍, 不弹打不开的页)。
+    """
+    try:
+        import urllib.error
+        import urllib.request
+        req = urllib.request.Request("http://127.0.0.1:%d/" % DSH_PORT, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                resp.read(256)
+                return True
+        except urllib.error.HTTPError:
+            return True
+        except (urllib.error.URLError, OSError):
+            return False
+    except Exception:
+        return False
+
+
+# ===== 活体接管(12-03 同语义, C# LiveTakeover/ProbeDshInBackground 的 Linux 形态) =====
+_dsh_probe_lock = threading.Lock()
+_dsh_probe_pid = None        # 在飞的身份探针 pid(单飞: 一次只发一个, 结论没回来不再发)
+_dsh_probe_rejected = set()  # retake 分支里被身份判定拒绝过的 pid 不再反复探针(每个新 pid 只判一次)
+_last_external_dsh_pid = None  # adopt 分支: 同一 pid 的探针结论已按当时身份处理过
+
+
+def _live_takeover_dsh(retake_phase):
+    """DSH 活体接管对账。
+
+    retake_phase=True 查「跟踪对象活着但端口已换人」(DSH 内自主重启/自更新);
+    False 查「面板没账」时的外部实例收编(与启动时接管同口径)。身份核实
+    (进程名→cmdline→HTTP 指纹)放后台单飞线程 —— 绝不在 5s 对账线程里同步做
+    最多 1.2s 的探针(与 Windows ProbeDshInBackground 同理)。
+    """
+    if time.time() < DSH.takeover_suppress_until:
+        return  # 抑制窗口内不探针不接: 收尾期的重接决策全都作废, 省掉整窗的空转探针
+    try:
+        owner = procman_find_port()
+    except Exception:
+        owner = None
+    if not owner:
+        return
+    if retake_phase:
+        tracked = DSH.tracker
+        if tracked is None or not DSH.running:
+            return
+        if owner == tracked.pid or owner in _dsh_probe_rejected:
+            return  # 同 pid 不动; 已被身份判定拒绝过的 pid 不再反复探针
+        _probe_dsh_background(owner, tracked.pid)
+    else:
+        if DSH.tracker is not None or DSH.proc is not None:
+            return
+        global _last_external_dsh_pid
+        if owner == _last_external_dsh_pid:
+            return  # 同一个 pid 只判一次; 探针结论已按当时身份处理过
+        _last_external_dsh_pid = owner
+        _probe_dsh_background(owner, None)
+
+
+def _probe_dsh_background(new_pid, tracked_pid):
+    """后台单飞身份探针, 结论回来后就地决策(Linux 无 UI 线程约束; 决策只碰
+    DSH 状态与日志, 不持任何 HTTP 句柄)。"""
+    global _dsh_probe_pid
+    with _dsh_probe_lock:
+        if _dsh_probe_pid is not None:
+            return
+        _dsh_probe_pid = new_pid
+    try:
+        _, prof = current_profile()
+        dd = DSH.dsh_dir_of(prof)
+    except Exception:
+        dd = ""
+
+    def work():
+        ok, why = procman.dsh_identity(new_pid, dd, DSH_PORT)
+        with _dsh_probe_lock:
+            _dsh_probe_pid = None
+        suppressed = time.time() < DSH.takeover_suppress_until
+        if tracked_pid is not None:
+            tracker_alive = (DSH.tracker is not None and DSH.tracker.pid == tracked_pid
+                             and DSH.running)
+            if takeover.dsh_should_retake(tracker_alive, tracked_pid, new_pid, ok, suppressed):
+                DSH.retake_live(tracked_pid, new_pid)
+            elif not ok and tracker_alive and new_pid not in _dsh_probe_rejected:
+                _dsh_probe_rejected.add(new_pid)
+                HUB.log("[接管] 3080 新进程 %d 身份未确认, 未接管(%s)" % (new_pid, why), "WARN")
+        else:
+            nothing_tracked = DSH.tracker is None and DSH.proc is None
+            # Linux 无桌面壳(Tauri 壳只在 Windows): shell_up 恒 False, 决策表两边同形
+            if takeover.dsh_should_adopt_external(nothing_tracked, False, suppressed, new_pid, ok):
+                DSH.adopt_external(new_pid, why)
+    threading.Thread(target=work, daemon=True).start()
+
+
+def _live_takeover_llama():
+    """llama 活体接管: 面板没账且不在抑制窗时, 端口属主是 llama-server 本尊
+    (进程名核实, 与启动时状态文件接管的 PID 复用防护同口径)就接回来。"""
+    if LLAMA.proc is not None or LLAMA.status == "starting":
+        return
+    if time.time() < LLAMA.takeover_suppress_until:
+        return
+    port = LLAMA.get_port() or 1234   # SafeLlamaPort 口径: 配置未就绪时兜自动发现端口
+    try:
+        owner = procman.find_process_by_port(port, name_filter=("llama-server",))
+    except Exception:
+        owner = None
+    if not owner:
+        return
+    if takeover.llama_should_adopt(True, False, owner, True):
+        _, prof = current_profile()
+        LLAMA.adopt_live(owner, profile=prof)
 
 
 _BODY_DICT_KEYS = ("profile", "config")
