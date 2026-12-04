@@ -900,6 +900,13 @@ public partial class LlamaManagerWindow : Window
 				Notice($"变体「{v.Name}」尚未安装（目录无 llama-server.exe）——请先用「＋ 安装新变体」完成安装。", isError: true);
 				return;
 			}
+			// 12-04 更新目标闸: 更新器中间目录(_llama_update/_quarantine)与外部工具托管目录
+			// (.lmstudio 等后端) 不作为更新目标——覆盖外部工具管理的安装就是"错误更新各个版本"
+			if (Services.LlamaScanService.IsInternalOrForeignDir(dir))
+			{
+				Notice($"「{v.Name}」是启动器更新/隔离的内部目录或外部工具托管的安装（如 LM Studio 后端），不作为更新目标。\n建议「移除」该登记；LM Studio 的后端请在 LM Studio 内更新。", isError: true);
+				return;
+			}
 			_busy = true;
 			UpdateButtons(true, llamaRun);
 			BtnCheckUpdate.Content = "⏳ 检查中...";

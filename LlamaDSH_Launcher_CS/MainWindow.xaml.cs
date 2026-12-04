@@ -1341,7 +1341,20 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		_variantGuard = true;
 		try
 		{
-			_llamaVariants = c.LlamaVariants ?? new List<Models.LlamaVariant>();
+			// 12-04 清理: 更新器中间目录(_llama_update/_quarantine)与外部工具托管目录(.lmstudio 等)
+			// 曾被扫描登记成变体——下拉堆满"各个版本"且可被错误覆盖更新。加载时一律剔除(配置也会随存盘收缩)。
+			int beforeVars = (c.LlamaVariants ?? new List<Models.LlamaVariant>()).Count;
+			int beforeHits = (_llamaScanHits ?? new List<Models.LlamaScanRecord>()).Count;
+			_llamaVariants = (c.LlamaVariants ?? new List<Models.LlamaVariant>())
+				.Where(v => !Services.LlamaScanService.IsInternalOrForeignDir(Toolchain.NormalizeDir(v.Dir)))
+				.ToList();
+			_llamaScanHits = (_llamaScanHits ?? new List<Models.LlamaScanRecord>())
+				.Where(h => !Services.LlamaScanService.IsInternalOrForeignDir(Toolchain.NormalizeDir(h.Dir)))
+				.ToList();
+			if (_llamaVariants.Count != beforeVars || _llamaScanHits.Count != beforeHits)
+			{
+				Log($"[变体] 清理了 {beforeVars - _llamaVariants.Count} 个变体 / {beforeHits - _llamaScanHits.Count} 条扫描登记（更新器中间目录与外部工具托管目录不再作为安装候选）");
+			}
 			if (_llamaVariants.Count == 0)
 			{
 				// 旧配置迁移: 现有目录注册为标准变体
@@ -2040,6 +2053,14 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			if (UpdateService.FindLlamaServerExe(dir) == null)
 			{
 				ShowNotice("未找到 llama-server.exe，请先填好 Llama 程序目录。", isError: true);
+				return;
+			}
+			// 12-04 更新目标闸: 更新器中间目录(_llama_update/_quarantine)与外部工具托管目录(.lmstudio 等)
+			// 不作为更新目标——启动器只更新自己/用户登记管理的安装
+			if (Services.LlamaScanService.IsInternalOrForeignDir(Toolchain.NormalizeDir(dir)))
+			{
+				ShowNotice("该目录是启动器更新/隔离的内部目录或外部工具托管的安装（如 LM Studio 后端），不作为更新目标。\n请在下拉切回你自己管理的变体（如「标准 llama.cpp」）。", isError: true);
+				Log("[更新] 已拒绝: 目标目录为内部/外部托管目录 " + dir);
 				return;
 			}
 			if (_llamaUpdBusy)
@@ -5212,7 +5233,16 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		if (_llamaProc != null && !IsAlive(_llamaProc))
 		{
 			int exitCode = 0;
-			int deadPid = _llamaProc.Id;
+			// deadPid 安全捕获: 进程句柄已失效时 .Id 抛 InvalidOperationException("No process
+			// is associated")——12-04 事故: 异常逃出退出处理 → 按钮不复位 → "停止亮着点不动"
+			int deadPid = 0;
+			try
+			{
+				deadPid = _llamaProc.Id;
+			}
+			catch
+			{
+			}
 			try
 			{
 				exitCode = _llamaProc.ExitCode;

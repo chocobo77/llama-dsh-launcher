@@ -50,6 +50,20 @@ public static class LlamaScanService
 		"tools", "dist", "output", "package", "target"
 	};
 
+	/// <summary>启动器内部目录与外部工具托管目录**不作为安装候选**（2026-12-04 事故：
+	/// 更新器的 _llama_update 解包目录与 _quarantine 隔离目录被扫描登记成变体，
+	/// 下拉里堆满"各个版本"；LM Studio 等外部工具管理的后端被官方包覆盖即损坏）。
+	/// dir 须已 NormalizeDir（反斜杠）。判定对大小写不敏感。</summary>
+	public static bool IsInternalOrForeignDir(string dir)
+	{
+		string d = dir.Replace('/', '\\');
+		return d.Contains("\\_llama_update\\", StringComparison.OrdinalIgnoreCase)
+			|| d.Contains("\\_quarantine\\", StringComparison.OrdinalIgnoreCase)
+			|| d.Contains("\\.lmstudio\\", StringComparison.OrdinalIgnoreCase)
+			|| d.EndsWith("\\_llama_update", StringComparison.OrdinalIgnoreCase)
+			|| d.EndsWith("\\_quarantine", StringComparison.OrdinalIgnoreCase);
+	}
+
 	/// <summary>扫描全机并组装候选。knownDirs = 已登记变体的 NormalizeDir 集合（大小写不敏感），
 	/// 命中其中的标 AlreadyRegistered。log 回调逐阶段写日志面板。</summary>
 	public static List<LlamaScanHit> Scan(Action<string>? log, HashSet<string>? knownDirs = null)
@@ -61,6 +75,11 @@ public static class LlamaScanService
 			string dir = Toolchain.NormalizeDir(raw);
 			if (dir.Length == 0 || hits.Any(h => string.Equals(h.Dir, dir, StringComparison.OrdinalIgnoreCase)))
 			{
+				continue;
+			}
+			if (IsInternalOrForeignDir(dir))
+			{
+				log?.Invoke("跳过（启动器内部/外部工具托管目录，不作为安装候选）: " + dir);
 				continue;
 			}
 			hits.Add(new LlamaScanHit
