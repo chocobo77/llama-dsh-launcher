@@ -2,8 +2,8 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="🦙 引擎管理（llama.cpp / ArcInt）" Width="960" Height="640"
-        WindowStartupLocation="CenterOwner"
-        Background="#161b22" ResizeMode="CanResize">
+        FontSize="13.5" WindowStartupLocation="CenterOwner"
+        Background="#161d26" ResizeMode="CanResize">
   <Grid Margin="10">
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto" />
@@ -14,21 +14,21 @@
     </Grid.RowDefinitions>
     <DockPanel Grid.Row="0" Margin="0,0,0,8">
       <Button Name="BtnRefresh" Content="⟳ 刷新" DockPanel.Dock="Left" Width="80" Click="Refresh_Click" />
-      <TextBlock Name="TxtHeader" Text="正在读取变体状态..." Foreground="#8b949e" VerticalAlignment="Center" Margin="10,0,0,0" TextTrimming="CharacterEllipsis" />
+      <TextBlock Name="TxtHeader" Text="正在读取变体状态..." Foreground="#a6b3c2" VerticalAlignment="Center" Margin="10,0,0,0" TextTrimming="CharacterEllipsis" />
     </DockPanel>
-    <ListView Grid.Row="1" Name="VariantList" Background="#0d1117" BorderBrush="#30363d" Foreground="#c9d1d9"
+    <ListView Grid.Row="1" Name="VariantList" Background="#10161d" BorderBrush="#26303c" Foreground="#e9eef5"
               SelectionChanged="VariantList_SelectionChanged"
               MouseDoubleClick="VariantList_MouseDoubleClick">
       <ListView.Resources>
         <Style TargetType="GridViewColumnHeader">
-          <Setter Property="Background" Value="#161b22" />
-          <Setter Property="Foreground" Value="#8b949e" />
-          <Setter Property="BorderBrush" Value="#30363d" />
+          <Setter Property="Background" Value="#161d26" />
+          <Setter Property="Foreground" Value="#a6b3c2" />
+          <Setter Property="BorderBrush" Value="#26303c" />
         </Style>
       </ListView.Resources>
       <ListView.ItemContainerStyle>
         <Style TargetType="ListViewItem">
-          <Setter Property="Foreground" Value="#c9d1d9" />
+          <Setter Property="Foreground" Value="#e9eef5" />
           <Setter Property="Background" Value="Transparent" />
           <Setter Property="Template">
             <Setter.Value>
@@ -40,10 +40,10 @@
                 </Border>
                 <ControlTemplate.Triggers>
                   <Trigger Property="IsMouseOver" Value="True">
-                    <Setter TargetName="Bd" Property="Background" Value="#21262d" />
+                    <Setter TargetName="Bd" Property="Background" Value="#1e2733" />
                   </Trigger>
                   <Trigger Property="IsSelected" Value="True">
-                    <Setter TargetName="Bd" Property="Background" Value="#264f78" />
+                    <Setter TargetName="Bd" Property="Background" Value="#2d4a6b" />
                     <Setter Property="Foreground" Value="#ffffff" />
                   </Trigger>
                   <MultiTrigger>
@@ -79,22 +79,22 @@
       <Button Name="BtnSetActive" Content="⭐ 设为当前" Width="110" Margin="0,0,6,0" Click="SetActive_Click" ToolTip="设为当前变体（Llama 运行中不可切换）" />
       <Button Name="BtnRemove" Content="🗑 移除变体" Width="110" Margin="0,0,6,0" Click="Remove_Click" ToolTip="移除选中变体（不删文件；至少保留一个）" />
     </WrapPanel>
-    <Border Grid.Row="3" Name="DlPanel" Background="#0d1117" BorderBrush="#30363d" BorderThickness="1" CornerRadius="6"
+    <Border Grid.Row="3" Name="DlPanel" Background="#10161d" BorderBrush="#26303c" BorderThickness="1" CornerRadius="6"
             Padding="10,8" Margin="0,0,0,4" Visibility="Collapsed">
       <DockPanel>
         <Button Name="BtnCancelDl" Content="⏹ 取消" DockPanel.Dock="Right" Width="80" Margin="10,0,0,0" Click="CancelDl_Click"
                 ToolTip="中止下载并清理临时文件" />
         <StackPanel DockPanel.Dock="Right" Margin="10,0,0,0" VerticalAlignment="Center">
-          <TextBlock Name="TxtDlSpeed" Text="" Foreground="#58a6ff" FontSize="11" HorizontalAlignment="Right" />
+          <TextBlock Name="TxtDlSpeed" Text="" Foreground="#6cb2ff" FontSize="12" HorizontalAlignment="Right" />
         </StackPanel>
         <StackPanel>
-          <TextBlock Name="TxtDlTitle" Text="" Foreground="#c9d1d9" FontSize="12" TextTrimming="CharacterEllipsis" />
-          <ProgressBar Name="BarDl" Height="14" Minimum="0" Maximum="100" Margin="0,6,0,0" Background="#0d1117" Foreground="#1f6feb" />
+          <TextBlock Name="TxtDlTitle" Text="" Foreground="#e9eef5" FontSize="12" TextTrimming="CharacterEllipsis" />
+          <ProgressBar Name="BarDl" Height="14" Minimum="0" Maximum="100" Margin="0,6,0,0" Background="#10161d" Foreground="#3574ef" />
         </StackPanel>
       </DockPanel>
     </Border>
     <TextBox Grid.Row="4" Name="MgrLog" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
-             Background="#0d1117" Foreground="#c9d1d9" FontFamily="Consolas" FontSize="11"
-             BorderBrush="#30363d" BorderThickness="1" Margin="0,4,0,0" />
+             Background="#10161d" Foreground="#e9eef5" FontFamily="Consolas" FontSize="12"
+             BorderBrush="#26303c" BorderThickness="1" Margin="0,4,0,0" />
   </Grid>
 </Window>

@@ -185,6 +185,9 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 	/// <summary>本次启动就绪后是否已经自动开过界面（Web 方式弹系统浏览器；每次手动"启动 DSH"只开一次）。</summary>
 	private bool _dshFrontAutoOpened;
 
+	/// <summary>Web 就绪探测等待在途（TryAutoOpenWeb 的后台轮询单飞）。</summary>
+	private volatile bool _webReadyWaitInFlight;
+
 	/// <summary>界面方式=桌面壳时本面板拉起的壳进程（host 由壳自管，面板只负责拉起与停止）。</summary>
 	private Process? _dshShellProc;
 
@@ -343,7 +346,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			{
 				Text = g.Title,
 				Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x3a, 0xa9, 0xff)),
-				FontSize = 13.0,
+				FontSize = 14.0,
 				FontWeight = FontWeights.Bold,
 				Margin = new Thickness(4, 12, 0, 4)
 			});
@@ -382,9 +385,9 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 						{
 							Text = "--" + item.Flag,
 							FontFamily = new System.Windows.Media.FontFamily("Consolas"),
-							FontSize = 11.0,
+							FontSize = 12.0,
 							TextWrapping = TextWrapping.Wrap,
-							Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(110, 118, 129)),
+							Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(139, 154, 169)),
 							Margin = new Thickness(20.0, 0.0, 0.0, 4.0)
 						};
 						_argLabels[item.Flag] = boolArg;
@@ -478,9 +481,9 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 					System.Windows.Controls.TextBlock argLbl = new System.Windows.Controls.TextBlock
 					{
 						FontFamily = new System.Windows.Media.FontFamily("Consolas"),
-						FontSize = 11.0,
+						FontSize = 12.0,
 						TextWrapping = TextWrapping.Wrap,
-						Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(110, 118, 129)),
+						Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(139, 154, 169)),
 						Margin = new Thickness(184.0, 0.0, 0.0, 4.0)
 					};
 					_argLabels[item.Flag] = argLbl;
@@ -530,11 +533,11 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		System.Windows.Controls.TextBlock badge = new System.Windows.Controls.TextBlock
 		{
 			Text = count.ToString(),
-			Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(139, 148, 158)),
-			FontSize = 11.0,
+			Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(166, 179, 194)),
+			FontSize = 12.0,
 			VerticalAlignment = VerticalAlignment.Center
 		};
-		title.FontSize = 12.0;                     // 二级标题: 比组标题(13)小一号、常规色
+		title.FontSize = 13.0;                     // 二级标题: 比组标题(13)小一号、常规色
 		DockPanel.SetDock(badge, Dock.Right);
 		DockPanel dp = new DockPanel();
 		dp.Children.Add(badge);
@@ -596,30 +599,30 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		ParamBreadcrumb.Inlines.Add(new System.Windows.Documents.Run(grpTitle ?? grpId)
 		{
 			Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x3a, 0xa9, 0xff)),
-			FontSize = 13.0,
+			FontSize = 14.0,
 			FontWeight = FontWeights.Bold
 		});
 		ParamBreadcrumb.Inlines.Add(new System.Windows.Documents.Run("  ▸  ")
 		{
-			Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(139, 148, 158)),
-			FontSize = 12.0
+			Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(166, 179, 194)),
+			FontSize = 13.0
 		});
 		ParamBreadcrumb.Inlines.Add(new System.Windows.Documents.Run(sub)
 		{
 			Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(230, 237, 243)),
-			FontSize = 12.0
+			FontSize = 13.0
 		});
 		ParamBreadcrumb.Inlines.Add(new System.Windows.Documents.Run("   ·   " + count + " 个参数")
 		{
-			Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(139, 148, 158)),
-			FontSize = 11.0
+			Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(166, 179, 194)),
+			FontSize = 12.0
 		});
 		foreach (var n in _navItems)
 		{
 			bool sel = n.GrpId == grpId && n.Sub == sub;
 			n.Item.Background = sel ? new SolidColorBrush(System.Windows.Media.Color.FromRgb(38, 79, 120)) : System.Windows.Media.Brushes.Transparent;
 			n.Title.Foreground = new SolidColorBrush(sel ? System.Windows.Media.Color.FromRgb(255, 255, 255) : System.Windows.Media.Color.FromRgb(201, 209, 217));
-			n.Badge.Foreground = new SolidColorBrush(sel ? System.Windows.Media.Color.FromRgb(255, 255, 255) : System.Windows.Media.Color.FromRgb(139, 148, 158));
+			n.Badge.Foreground = new SolidColorBrush(sel ? System.Windows.Media.Color.FromRgb(255, 255, 255) : System.Windows.Media.Color.FromRgb(166, 179, 194));
 		}
 	}
 
@@ -677,7 +680,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			{
 				Text = n.GrpTitle + "  ▸  " + n.Sub + "   ·   " + hits.Count + " 项",
 				Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(210, 168, 83)),
-				FontSize = 12.0,
+				FontSize = 13.0,
 				FontWeight = FontWeights.SemiBold,
 				Margin = new Thickness(0, 8, 0, 3)
 			});
@@ -702,7 +705,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			ParamContent.Children.Add(new System.Windows.Controls.TextBlock
 			{
 				Text = "没有匹配 \"" + q + "\" 的参数",
-				Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(139, 148, 158)),
+				Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(166, 179, 194)),
 				Margin = new Thickness(0, 12, 0, 0)
 			});
 		}
@@ -1485,7 +1488,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 	// 状态行配色（收口前散落在各写入点，同一组 RGB 重复十几次）
 	private static readonly System.Windows.Media.Color StatusOrange = System.Windows.Media.Color.FromRgb(240, 136, 62);
 	private static readonly System.Windows.Media.Color StatusGreen = System.Windows.Media.Color.FromRgb(63, 185, 80);
-	private static readonly System.Windows.Media.Color StatusGray = System.Windows.Media.Color.FromRgb(139, 148, 158);
+	private static readonly System.Windows.Media.Color StatusGray = System.Windows.Media.Color.FromRgb(166, 179, 194);
 	private static readonly System.Windows.Media.Color StatusRed = System.Windows.Media.Color.FromRgb(218, 54, 51);
 
 	/// <summary>Llama 状态行唯一写入口：非 llama 引擎自动追加「 · arcint」后缀——arcint
@@ -2417,7 +2420,8 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			SetDshCompatBtn(false);
 			if (!report.HasRepairable)
 			{
-				ShowNotice(BuildCompatSummary(report) + "\n\n未发现可自动修复的问题。", isError: true);
+				// 好消息不该标红: 干净结果走 Success(绿色描边), 不再整块红底"惊悚"
+				ShowNotice(BuildCompatSummary(report) + "\n\n未发现可自动修复的问题。", NoticeKind.Success);
 				return;
 			}
 			if (System.Windows.MessageBox.Show(BuildCompatSummary(report) + "\n\n是否立即修复？（自动备份，可回溯）", "DSH 兼容性修复", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
@@ -2464,7 +2468,8 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		string verdict = res.Completed
 			? "兼容性修复完成。"
 			: "修复已执行，仍有错误 " + res.RemainingErrors + " · 可修复 " + res.RemainingRepairable + "。";
-		ShowNotice(verdict + "\n\n" + string.Join("\n", res.Messages) + "\n\n" + BuildCompatSummary(res.Report), isError: true);
+		ShowNotice(verdict + "\n\n" + string.Join("\n", res.Messages) + "\n\n" + BuildCompatSummary(res.Report),
+			res.Completed ? NoticeKind.Success : NoticeKind.Warn);
 		// 修复后仍不兼容的插件：放行与否由用户逐次决定（工具不代替用户接受风险）
 		List<DshPluginInfo> stillBad = DshCompatService.ExemptCandidates(res.Report);
 		if (stillBad.Count > 0 && !string.IsNullOrEmpty(res.Report.DshVersion))
@@ -4079,7 +4084,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			kv.Value.Text = args;
 			kv.Value.Foreground = new SolidColorBrush(emitted
 				? System.Windows.Media.Color.FromRgb(63, 185, 80)
-				: System.Windows.Media.Color.FromRgb(110, 118, 129));
+				: System.Windows.Media.Color.FromRgb(139, 154, 169));
 		}
 	}
 
@@ -6224,12 +6229,12 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 				+ (key.Length == 0
 					? "；⚠ 未设 API 密钥——同网段任何设备无需认证即可调用，建议上方填写"
 					: "；已启用 API 密钥认证");
-			LblLanHint.Foreground = new SolidColorBrush(key.Length == 0 ? Color.FromRgb(0xf0, 0x88, 0x3e) : Color.FromRgb(0x4a, 0xde, 0x80));
+			LblLanHint.Foreground = new SolidColorBrush(key.Length == 0 ? Color.FromRgb(0xf0, 0xa0, 0x4e) : Color.FromRgb(0x4a, 0xde, 0x80));
 		}
 		else
 		{
 			LblLanHint.Text = "当前仅本机可访问（http://127.0.0.1:" + port + "）。点右上「共享到局域网」= llama.cpp --host 0.0.0.0（重启 Llama 后生效）";
-			LblLanHint.Foreground = new SolidColorBrush(Color.FromRgb(0x8b, 0x94, 0x9e));
+			LblLanHint.Foreground = new SolidColorBrush(Color.FromRgb(0x9a, 0xa7, 0xb3));
 		}
 	}
 
@@ -6498,12 +6503,20 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			catch
 			{
 			}
-			_dshBootLogPath = text2;
-			bool elevated = new System.Security.Principal.WindowsPrincipal(System.Security.Principal.WindowsIdentity.GetCurrent()).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+		_dshBootLogPath = text2;
+		bool elevated = new System.Security.Principal.WindowsPrincipal(System.Security.Principal.WindowsIdentity.GetCurrent()).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+		// 12-03 日志瘦身：当年的 WMI 环境排障诊断(CHILD-ENV/整个 set 转储/where node)已稳固，
+		// 默认不再倒进启动日志（LLAMADSH_BOOT_DIAG=1 可临时恢复排障口径）
+		bool bootDiag = BootDiag;
+		if (bootDiag)
+		{
 			File.AppendAllText(text2, "[diag] launcher elevated=" + elevated + " temp=" + Path.GetTempPath() + "\r\n");
-			string detPrefix = Toolchain.PathPrefix;
-			string detSetPath = string.IsNullOrEmpty(detPrefix) ? "" : ("set \"PATH=" + detPrefix + ";%PATH%\" & ");
-			string text3 = "cmd.exe /c " + detSetPath + "cd /d \"" + dshDir + "\" & echo ===CHILD-ENV=== >> \"" + text2 + "\" 2>&1 & set >> \"" + text2 + "\" 2>&1 & where node >> \"" + text2 + "\" 2>&1 & " + detNodeCmd + " -v >> \"" + text2 + "\" 2>&1 & echo ===BOOT=== >> \"" + text2 + "\" 2>&1 & " + text + " >> \"" + text2 + "\" 2>&1";
+		}
+		string detPrefix = Toolchain.PathPrefix;
+		string detSetPath = string.IsNullOrEmpty(detPrefix) ? "" : ("set \"PATH=" + detPrefix + ";%PATH%\" & ");
+		string text3 = bootDiag
+			? "cmd.exe /c " + detSetPath + "cd /d \"" + dshDir + "\" & echo ===CHILD-ENV=== >> \"" + text2 + "\" 2>&1 & set >> \"" + text2 + "\" 2>&1 & where node >> \"" + text2 + "\" 2>&1 & " + detNodeCmd + " -v >> \"" + text2 + "\" 2>&1 & echo ===BOOT=== >> \"" + text2 + "\" 2>&1 & " + text + " >> \"" + text2 + "\" 2>&1"
+			: "cmd.exe /c " + detSetPath + "cd /d \"" + dshDir + "\" & " + text + " >> \"" + text2 + "\" 2>&1";
 			using (System.Management.ManagementClass managementClass = new System.Management.ManagementClass("Win32_Process"))
 			{
 				System.Management.ManagementBaseObject methodParameters = managementClass.GetMethodParameters("Create");
@@ -6532,7 +6545,10 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 						if (envArray != null) startup["EnvironmentVariables"] = envArray;
 						methodParameters["ProcessStartupInformation"] = startup;
 					}
-					File.AppendAllText(text2, "[diag] explicit env entries=" + envIndex + "\r\n");
+					if (bootDiag)
+					{
+						File.AppendAllText(text2, "[diag] explicit env entries=" + envIndex + "\r\n");
+					}
 				}
 				catch (Exception envEx)
 				{
@@ -6631,8 +6647,12 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			string elevPrefix = Toolchain.PathPrefix;
 			string elevSetPath = string.IsNullOrEmpty(elevPrefix) ? "" : ("set \"PATH=" + elevPrefix + ";%PATH%\" & ");
 			string text3 = elevSetPath + (string.IsNullOrEmpty(dshDir) ? "" : ("cd /d \"" + dshDir + "\" & "));
-			string text4 = ((text2 != null) ? ("powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + text2 + "\" >> \"" + text + "\" 2>&1 & ") : "");
-			File.AppendAllText(text, "[diag] launcher elevated=" + elevated + " admin-mode=True temp=" + Path.GetTempPath() + "\r\n");
+			// 游戏句柄探针的 stdout 纯属诊断, 默认不再进启动日志（BootDiag=1 才保留）
+			string text4 = ((text2 != null && BootDiag) ? ("powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + text2 + "\" >> \"" + text + "\" 2>&1 & ") : "");
+			if (BootDiag)
+			{
+				File.AppendAllText(text, "[diag] launcher elevated=" + elevated + " admin-mode=True temp=" + Path.GetTempPath() + "\r\n");
+			}
 			ProcessStartInfo processStartInfo = new ProcessStartInfo
 			{
 				UseShellExecute = true,
@@ -6970,7 +6990,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			SaveState();
 			Log($"DSH wrapper {num}->{num2.Value}");
 			// 接缝行：agent 客户端(BootId 未变)与面板都能看到"进程换人了，账没断"
-			_logPending.Enqueue(("── DSH 进程已更替 " + num + "→" + num2.Value + "（wrapper 让位，控制与日志续接）──", "INFO"));
+			_logPending.Enqueue(("── DSH 进程已更替 " + num + "→" + num2.Value + "(wrapper 让位，控制续接) ──", "INFO"));
 		}
 		else
 		{
@@ -6990,7 +7010,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			else
 			{
 				LblDshStatus.Text = "● 已停止";
-				LblDshStatus.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(139, 148, 158));
+				LblDshStatus.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(166, 179, 194));
 				Log("--- DSH 已退出 ---");
 			}
 			ClearStateFor("dsh");
@@ -7173,7 +7193,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 				BtnDshStop.IsEnabled = false;
 				BtnDshRestart.IsEnabled = BtnDshStop.IsEnabled;
 				LblDshStatus.Text = "● 已停止";
-				LblDshStatus.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(139, 148, 158));
+				LblDshStatus.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(166, 179, 194));
 				Log("--- DSH 已彻底停止 ---");
 			}
 			else
@@ -7836,7 +7856,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 				BtnDshStop.IsEnabled = false;
 				BtnDshRestart.IsEnabled = BtnDshStop.IsEnabled;
 				LblDshStatus.Text = "● 已停止";
-				LblDshStatus.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(139, 148, 158));
+				LblDshStatus.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(166, 179, 194));
 				Log("--- 桌面壳已停止 ---");
 			}
 			else
@@ -7852,27 +7872,89 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		}));
 	}
 
+	/// <summary>启动日志诊断口：默认安静（12-03 用户反馈"全是废话"），设 LLAMADSH_BOOT_DIAG=1
+	/// 才恢复当年的 WMI 环境排障口径（env 转储/探针输出/diag 行）。</summary>
+	private static bool BootDiag => Environment.GetEnvironmentVariable("LLAMADSH_BOOT_DIAG") == "1";
+
 	/// <summary>Web 方式就绪后自动弹一次系统浏览器（启动命令带 --no-open，由面板掌握这一次打开）。
-	/// 每次手动「启动 DSH」只开一次；接管/恢复场景走不到这里，不会自动弹。</summary>
+	/// 每次手动「启动 DSH」只开一次；接管/恢复场景走不到这里，不会自动弹。
+	/// 12-03 起加就绪门控：3080 有监听 ≠ 页面可用（node 早早 bind，页面要再过几秒才就绪），
+	/// 先后台轮询真就绪探测，拿到 HTTP 响应才打开；20s 仍不就绪则不打开并如实写日志。</summary>
 	private void TryAutoOpenWeb()
 	{
-		if (_dshFrontAutoOpened)
+		if (_dshFrontAutoOpened || _webReadyWaitInFlight)
 		{
 			return;
 		}
-		_dshFrontAutoOpened = true;
-		string url = "http://127.0.0.1:3080";
-		Log("Open:" + url);
+		_webReadyWaitInFlight = true;
+		Task.Run(delegate
+		{
+			try
+			{
+				for (int i = 0; i < 40; i++) // 最多 20s
+				{
+					Thread.Sleep(500);
+					if (WebReadyProbe())
+					{
+						Dispatcher.BeginInvoke((Delegate)(Action)delegate
+						{
+							_webReadyWaitInFlight = false;
+							if (_dshFrontAutoOpened)
+							{
+								return;
+							}
+							_dshFrontAutoOpened = true;
+							string url = "http://127.0.0.1:3080";
+							Log("Open:" + url + "（就绪探测通过，自动打开）");
+							try
+							{
+								Process.Start(new ProcessStartInfo(url)
+								{
+									UseShellExecute = true
+								});
+							}
+							catch (Exception ex)
+							{
+								LogError(ex, "自动打开 Web 失败");
+							}
+						}, Array.Empty<object>());
+						return;
+					}
+				}
+				Dispatcher.BeginInvoke((Delegate)(Action)delegate
+				{
+					_webReadyWaitInFlight = false;
+					Log("[Web] 启动后 20s 内页面未就绪，本次不自动打开（可随时点「🌐 打开 Web」手动开）", "WARN");
+				}, Array.Empty<object>());
+			}
+			catch (Exception ex)
+			{
+				Dispatcher.BeginInvoke((Delegate)(Action)delegate
+				{
+					_webReadyWaitInFlight = false;
+					LogError(ex, "Web 就绪探测失败");
+				}, Array.Empty<object>());
+			}
+		});
+	}
+
+	/// <summary>Web 真就绪探测：对 3080 发一次 HTTP 请求，拿到**任何**状态码（含 401 认证挑战）
+	/// 都算服务在真实应答；连接被拒/超时算未就绪。后台线程调用，2s 超时。</summary>
+	private static bool WebReadyProbe()
+	{
 		try
 		{
-			Process.Start(new ProcessStartInfo(url)
+			using var http = new System.Net.Http.HttpClient(new System.Net.Http.HttpClientHandler
 			{
-				UseShellExecute = true
+				AllowAutoRedirect = false
 			});
+			http.Timeout = TimeSpan.FromSeconds(2);
+			using var resp = http.GetAsync("http://127.0.0.1:3080").GetAwaiter().GetResult();
+			return true;
 		}
-		catch (Exception ex)
+		catch
 		{
-			LogError(ex, "自动打开 Web 失败");
+			return false;
 		}
 	}
 
@@ -8271,20 +8353,36 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 	}
 
 	/// <summary>非模态提示条：不阻塞调用流（finally 能立刻执行），到期自动隐藏。</summary>
+	/// <summary>提示条级别：决定图标/边框/底色/停留时长。Error 才用暗红（低饱和），结果正常
+	/// 的提示绝不再整块红底——「未发现可修复问题」以前也是红的，乍一看像出了大事。</summary>
+	internal enum NoticeKind { Info, Success, Warn, Error }
+
 	internal void ShowNotice(string message, bool isError = false)
+	{
+		ShowNotice(message, isError ? NoticeKind.Error : NoticeKind.Info);
+	}
+
+	internal void ShowNotice(string message, NoticeKind kind)
 	{
 		if (!Dispatcher.CheckAccess())
 		{
-			Dispatcher.BeginInvoke((Action)(() => ShowNotice(message, isError)));
+			Dispatcher.BeginInvoke((Action)(() => ShowNotice(message, kind)));
 			return;
 		}
+		// 调色板对齐 GitHub Dark：全部低饱和暗底, 靠图标与描边区分级别, 不再整块红底惊悚
+		(System.Windows.Media.Color icon, string iconGlyph, System.Windows.Media.Color border,
+		 System.Windows.Media.Color bg, int seconds) spec = kind switch
+		{
+			NoticeKind.Success => (FromRgb(0x3f, 0xb9, 0x50), "✓", FromRgb(0x23, 0x86, 0x36), FromRgb(0x10, 0x2a, 0x1e), 10),
+			NoticeKind.Warn => (FromRgb(0xd2, 0x99, 0x22), "⚠", FromRgb(0x9e, 0x6a, 0x03), FromRgb(0x27, 0x21, 0x14), 18),
+			NoticeKind.Error => (FromRgb(0xf8, 0x51, 0x49), "✕", FromRgb(0x8b, 0x2d, 0x2d), FromRgb(0x2d, 0x15, 0x18), 25),
+			_ => (FromRgb(0x58, 0xa6, 0xff), "ℹ", FromRgb(0x3d, 0x44, 0x4d), FromRgb(0x1f, 0x29, 0x37), 10),
+		};
+		NoticeIcon.Text = spec.iconGlyph;
+		NoticeIcon.Foreground = new SolidColorBrush(spec.icon);
 		NoticeText.Text = message;
-		NoticeBar.Background = new SolidColorBrush(isError
-			? System.Windows.Media.Color.FromRgb(0x4a, 0x1f, 0x1f)
-			: System.Windows.Media.Color.FromRgb(0x1f, 0x29, 0x37));
-		NoticeBar.BorderBrush = new SolidColorBrush(isError
-			? System.Windows.Media.Color.FromRgb(0x8b, 0x2d, 0x2d)
-			: System.Windows.Media.Color.FromRgb(0x3d, 0x44, 0x4d));
+		NoticeBar.Background = new SolidColorBrush(spec.bg);
+		NoticeBar.BorderBrush = new SolidColorBrush(spec.border);
 		NoticeBar.Visibility = Visibility.Visible;
 		if (_noticeTimer == null)
 		{
@@ -8296,8 +8394,14 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			};
 		}
 		_noticeTimer.Stop();
-		_noticeTimer.Interval = TimeSpan.FromSeconds(isError ? 12 : 8);
+		// 停留时长: 旧版 8s/12s 被反馈"停留短暂"——分级放宽, Error 最长 25s 且随时可 ✕
+		_noticeTimer.Interval = TimeSpan.FromSeconds(spec.seconds);
 		_noticeTimer.Start();
+	}
+
+	private static System.Windows.Media.Color FromRgb(byte r, byte g, byte b)
+	{
+		return System.Windows.Media.Color.FromRgb(r, g, b);
 	}
 
 	private void CloseNotice_Click(object s, RoutedEventArgs e)
@@ -9051,7 +9155,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 	{
 		b.Text = ok ? src : "无数据";
 		b.Background = new SolidColorBrush(ok ? System.Windows.Media.Color.FromArgb(0x1f, 0x34, 0xd3, 0x99) : System.Windows.Media.Color.FromArgb(0x22, 0x8b, 0x94, 0x9e));
-		b.Foreground = new SolidColorBrush(ok ? System.Windows.Media.Color.FromRgb(0x4a, 0xde, 0x80) : System.Windows.Media.Color.FromRgb(0x8b, 0x94, 0x9e));
+		b.Foreground = new SolidColorBrush(ok ? System.Windows.Media.Color.FromRgb(0x4a, 0xde, 0x80) : System.Windows.Media.Color.FromRgb(0x9a, 0xa7, 0xb3));
 	}
 
 	// Llama 状态卡(全字段)
@@ -9098,7 +9202,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		{
 			phaseText = "生成中";
 			pillBg = System.Windows.Media.Color.FromArgb(0x2e, 0x7c, 0xd7, 0xf7);
-			pillFg = System.Windows.Media.Color.FromRgb(0x7c, 0xd7, 0xf7);
+			pillFg = System.Windows.Media.Color.FromRgb(0x7c, 0xd0, 0xff);
 		}
 		else if (phase == "prompt_processing")
 		{
@@ -9110,7 +9214,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		{
 			phaseText = "空闲";
 			pillBg = System.Windows.Media.Color.FromArgb(0x1a, 0x8e, 0x97, 0x9f);
-			pillFg = System.Windows.Media.Color.FromRgb(0x8e, 0x97, 0x9f);
+			pillFg = System.Windows.Media.Color.FromRgb(0x8b, 0x9a, 0xa9);
 		}
 		if (_vramBreakerTriggered)
 		{
@@ -9190,8 +9294,19 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			leftText = api?.LogTaskId is long pt ? $"Prompt 处理中 · 任务 #{pt}" : "Prompt 处理中";
 			double eta = spd > 0 && total > 0 ? Math.Max(0.0, (1.0 - prog) * total / spd) : -1.0;
 			rightText = $"prompt {FmtTok(total)} tokens · 上下文 {ctxText}{ctxPct}" + (eta > 0 ? $" · 预计剩余 {FmtEta(eta)}" : "") + cacheHitText;
-			// 有进度给确定条, 没有给脉冲(0% 静止条看起来像纯装饰)
-			SetMonBar(true, ToneInfo, prog > 0 ? prog * 100.0 : null);
+			// 真进度(slots 已处理/总数)优先; 拿不到时摆上下文占用(预填充期 ctx 快速上升, 真实信号)而非脉冲
+			if (prog > 0)
+			{
+				SetMonBar("Prompt 预填充进度", ToneInfo, prog * 100.0);
+			}
+			else if (ctxUsed >= 0 && ctxTotal > 0)
+			{
+				SetMonBar("上下文占用", ToneAccent, Math.Min(100.0, ctxUsed * 100.0 / ctxTotal));
+			}
+			else
+			{
+				SetMonBar("", ToneInfo, null);
+			}
 		}
 		else if (online && phase == "decoding")
 		{
@@ -9216,7 +9331,20 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			leftText = taskNo is long dt ? $"生成中 · 任务 #{dt}" + (api.IsChild == true ? " · 子任务" : "") : "生成中";
 			double eta = hasLimit && live > 0 ? act.NRemain / live : -1.0;
 			rightText = $"剩余 {remainText} tokens · 上下文 {ctxText}{ctxPct}" + (eta > 0 ? $" · 预计完成 {FmtEta(eta)}" : "") + cacheHitText;
-			SetMonBar(true, ToneInfo, barPct >= 0 ? barPct : null);
+			// 条只摆真实量: 设了生成上限 = 配额进度; 没设上限(最常见) = 上下文占用(随生成真实上升);
+			// 两者都不可得才空条 —— 绝不来回荡的假进度
+			if (barPct >= 0)
+			{
+				SetMonBar("生成配额进度", ToneInfo, barPct);
+			}
+			else if (ctxUsed >= 0 && ctxTotal > 0)
+			{
+				SetMonBar("上下文占用", ToneAccent, Math.Min(100.0, ctxUsed * 100.0 / ctxTotal));
+			}
+			else
+			{
+				SetMonBar("", ToneInfo, null);
+			}
 		}
 		else
 		{
@@ -9230,7 +9358,15 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			Stat3Label.Text = "上下文占用";
 			Stat3Val.Text = ctxText;
 			Stat3Unit.Text = ctxPct;
-			SetMonBar(false, ToneAccent, 0.0);
+			// 空闲: 条退隐为上次任务的上下文占用(有数才摆), 与上方 Stat3 同源
+			if (ctxUsed >= 0 && ctxTotal > 0)
+			{
+				SetMonBar("上下文占用", ToneAccent2, Math.Min(100.0, ctxUsed * 100.0 / ctxTotal));
+			}
+			else
+			{
+				SetMonBar("", ToneAccent2, null);
+			}
 			leftText = _vramBreakerTriggered ? "显存熔断已触发，llama 已停止" : (llamaUp ? "空闲 · 等待新任务" : "llama 未启动");
 			rightText = "";
 			if (lt != null)
@@ -9434,47 +9570,24 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 	}
 
 	// 真进度条: pct 有值=决定填充, 无值=不定态滑块
-	private void SetMonBar(bool active, System.Windows.Media.Color tone, double? pct)
+	/// <summary>推理状态条（2026-12-03 重设计，参照 Strata monitor：进度不可知就摆真实量，绝不做
+	/// 来回荡的脉冲动画——假进度被用户点名批评）。caption 声明条的语义（预填充进度/生成配额进度/
+	/// 上下文占用），pct=null 表示本相态没有真实量可摆 → 空条+空标签，绝不自欺。</summary>
+	private void SetMonBar(string caption, System.Windows.Media.Color tone, double? pct)
 	{
+		MonBarCaption.Text = pct.HasValue ? caption : "";
 		MonBarFill.Background = new SolidColorBrush(tone);
 		double w = MonBar.ActualWidth;
-		if (!active)
+		// 兜底停掉历史遗留的脉冲动画(本版已不再发起)
+		MonBarFill.BeginAnimation(System.Windows.FrameworkElement.WidthProperty, null);
+		if (!pct.HasValue || w <= 0)
 		{
-			MonBarFill.BeginAnimation(System.Windows.FrameworkElement.WidthProperty, null);
 			MonBarFill.Width = 0.0;
-			_barAnim = null;
 			return;
 		}
-		if (pct.HasValue && w > 0)
-		{
-			if (_barAnim != null)
-			{
-				MonBarFill.BeginAnimation(System.Windows.FrameworkElement.WidthProperty, null);
-				_barAnim = null;
-			}
-			MonBarFill.Width = Math.Max(0.0, Math.Min(1.0, pct.Value / 100.0)) * w;
-			return;
-		}
-		// 无确定进度: 脉冲动画表示"活着"。已在脉冲中时不重复启动、也不许把上一拍启动的动画杀掉
-		// (旧行为先 BeginAnimation(null) 再早退, 每拍把动画停掉 —— 进度条看起来纯装饰)。
-		if (w <= 0 || _barAnim != null)
-		{
-			return;
-		}
-		var anim = new System.Windows.Media.Animation.DoubleAnimation
-		{
-			From = 0.0,
-			To = w,
-			Duration = new System.Windows.Duration(TimeSpan.FromSeconds(1.6)),
-			AutoReverse = true,
-			RepeatBehavior = System.Windows.Media.Animation.RepeatBehavior.Forever,
-			EasingFunction = new System.Windows.Media.Animation.SineEase { EasingMode = System.Windows.Media.Animation.EasingMode.EaseInOut }
-		};
-		_barAnim = anim;
-		MonBarFill.BeginAnimation(System.Windows.FrameworkElement.WidthProperty, anim);
+		MonBarFill.Width = Math.Max(0.0, Math.Min(1.0, pct.Value / 100.0)) * w;
 	}
 
-	private System.Windows.Media.Animation.DoubleAnimation? _barAnim;
 
 	// 时长: 42s / 3m12s / 1h02m
 	private static string FmtEta(double sec)
@@ -9570,7 +9683,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			var color = e.Level == "error" ? Color.FromRgb(0xff, 0x8a, 0x98)
 				: e.Level == "warn" ? Color.FromRgb(0xf8, 0xc9, 0x6a)
 				: e.Level == "ok" ? Color.FromRgb(0x4a, 0xde, 0x80)
-				: Color.FromRgb(0x8e, 0x97, 0x9f);
+				: Color.FromRgb(0x8b, 0x9a, 0xa9);
 			list.Add(new
 			{
 				Line = $"{e.Ts:HH:mm:ss}  {e.Msg}",
@@ -9584,7 +9697,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 
 	private static Grid CreateBar(double pct, Color color, double height)
 	{
-	var g = new Grid { Height = height, Background = new SolidColorBrush(Color.FromRgb(0x1d, 0x22, 0x26)) };
+	var g = new Grid { Height = height, Background = new SolidColorBrush(Color.FromRgb(0x1a, 0x21, 0x2b)) };
 	g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.0, Math.Min(100.0, pct)), GridUnitType.Star) });
 	g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.0, 100 - Math.Min(100.0, pct)), GridUnitType.Star) });
 	g.Children.Add(new Border { Background = new SolidColorBrush(color), CornerRadius = new CornerRadius(2) });
@@ -9880,7 +9993,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		{
 			double pct = Math.Min(100.0, ctxUsed * 100.0 / ctxTotal);
 			CtxVal.Text = FmtTok(ctxUsed);
-			CtxVal.Foreground = new SolidColorBrush(pct >= 90 ? Color.FromRgb(0xff, 0x8a, 0x98) : pct >= 70 ? Color.FromRgb(0xf8, 0xc9, 0x6a) : Color.FromRgb(0xee, 0xf1, 0xf3));
+			CtxVal.Foreground = new SolidColorBrush(pct >= 90 ? Color.FromRgb(0xff, 0x8a, 0x98) : pct >= 70 ? Color.FromRgb(0xf8, 0xc9, 0x6a) : Color.FromRgb(0xf2, 0xf6, 0xfa));
 			CtxMax.Text = FmtTok(ctxTotal);
 			CtxBadge.Visibility = pct >= 90 ? Visibility.Visible : Visibility.Collapsed;
 			if (CtxBar.ActualWidth > 0)
@@ -9906,9 +10019,9 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		{
 			MtpRing.StrokeDashArray = new System.Windows.Media.DoubleCollection { Math.Max(0.02, 24.74 * acc), 100.0 };
 			MtpRing.Opacity = 1.0;
-			MtpRing.Stroke = new SolidColorBrush(acc < 0.65 ? Color.FromRgb(0xff, 0x5a, 0x6e) : acc < 0.8 ? Color.FromRgb(0xf5, 0xb5, 0x3d) : Color.FromRgb(0x7c, 0xd7, 0xf7));
+			MtpRing.Stroke = new SolidColorBrush(acc < 0.65 ? Color.FromRgb(0xff, 0x5a, 0x6e) : acc < 0.8 ? Color.FromRgb(0xf5, 0xb5, 0x3d) : Color.FromRgb(0x7c, 0xd0, 0xff));
 			MtpVal.Text = $"{acc * 100.0:F1}%";
-			MtpVal.Foreground = new SolidColorBrush(acc < 0.65 ? Color.FromRgb(0xff, 0x8a, 0x98) : acc < 0.8 ? Color.FromRgb(0xf8, 0xc9, 0x6a) : Color.FromRgb(0xee, 0xf1, 0xf3));
+			MtpVal.Foreground = new SolidColorBrush(acc < 0.65 ? Color.FromRgb(0xff, 0x8a, 0x98) : acc < 0.8 ? Color.FromRgb(0xf8, 0xc9, 0x6a) : Color.FromRgb(0xf2, 0xf6, 0xfa));
 			string src = api.SpecDrafted > 0 ? "metrics" : "log";
 			MtpSub.Text = $"{api.MtpAccepted} / {api.MtpGenerated} · mean {api.MtpMeanLen:0.##}" + (api.GraphsReused is long gr ? $" · graphs {gr}" : "") + $" ({src})";
 		}
@@ -10032,7 +10145,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			GpuPanelsHost.Children.Clear();
 			if (gpus.Count == 0)
 			{
-				GpuPanelsHost.Children.Add(new TextBlock { Text = "▣ 数据不可用（需要 NVIDIA 驱动 NVML）", Foreground = new SolidColorBrush(Color.FromRgb(0x8e, 0x97, 0x9f)), FontSize = 12, Margin = new Thickness(4, 2, 0, 2) });
+				GpuPanelsHost.Children.Add(new TextBlock { Text = "▣ 数据不可用（需要 NVIDIA 驱动 NVML）", Foreground = new SolidColorBrush(Color.FromRgb(0x8b, 0x9a, 0xa9)), FontSize = 13, Margin = new Thickness(4, 2, 0, 2) });
 				return;
 			}
 			foreach (var g in gpus)
@@ -10050,8 +10163,8 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 				root.Children.Add(new TextBlock
 				{
 					Text = $"GPU{g.Index} · {(string.IsNullOrEmpty(g.Name) ? "NVIDIA GPU" : g.Name)}",
-					Foreground = new SolidColorBrush(Color.FromRgb(0xee, 0xf1, 0xf3)),
-					FontSize = 13,
+					Foreground = new SolidColorBrush(Color.FromRgb(0xf2, 0xf6, 0xfa)),
+					FontSize = 14,
 					FontWeight = FontWeights.Bold,
 				});
 				var body = new Grid { Margin = new Thickness(0, 8, 0, 0) };
@@ -10060,13 +10173,13 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 				// 环形利用率
 				var ringWrap = new Grid { Width = 104, Height = 104, VerticalAlignment = VerticalAlignment.Center };
 				const double utilArc = 30.04; // 270° of r=42 圈(=104 边长 stroke8), WPF dash 单位=×8
-				ringWrap.Children.Add(new System.Windows.Shapes.Ellipse { Stroke = new SolidColorBrush(Color.FromRgb(0x1d, 0x22, 0x26)), StrokeThickness = 8, StrokeDashCap = PenLineCap.Round, StrokeDashArray = new DoubleCollection { utilArc, 100.0 }, RenderTransformOrigin = new Point(0.5, 0.5) });
+				ringWrap.Children.Add(new System.Windows.Shapes.Ellipse { Stroke = new SolidColorBrush(Color.FromRgb(0x1a, 0x21, 0x2b)), StrokeThickness = 8, StrokeDashCap = PenLineCap.Round, StrokeDashArray = new DoubleCollection { utilArc, 100.0 }, RenderTransformOrigin = new Point(0.5, 0.5) });
 				double frac = Math.Max(0.0, Math.Min(1.0, g.Util / 100.0));
 				var utilColor = g.Util >= 90 ? Color.FromRgb(0xff, 0x5a, 0x6e) : g.Util >= 70 ? Color.FromRgb(0xf5, 0xb5, 0x3d) : Color.FromRgb(0x34, 0xd3, 0x99);
 				ringWrap.Children.Add(new System.Windows.Shapes.Ellipse { Stroke = new SolidColorBrush(utilColor), StrokeThickness = 8, StrokeDashCap = PenLineCap.Round, StrokeDashArray = new DoubleCollection { Math.Max(0.02, utilArc * frac), 100.0 }, RenderTransformOrigin = new Point(0.5, 0.5) });
 				var ringLabel = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
-				ringLabel.Children.Add(new TextBlock { Text = $"{g.Util:F0}", FontSize = 20, FontWeight = FontWeights.Bold, FontFamily = new FontFamily("Consolas"), Foreground = new SolidColorBrush(Color.FromRgb(0xee, 0xf1, 0xf3)), HorizontalAlignment = HorizontalAlignment.Center });
-				ringLabel.Children.Add(new TextBlock { Text = "利用率", FontSize = 9, Foreground = new SolidColorBrush(Color.FromRgb(0x8e, 0x97, 0x9f)), HorizontalAlignment = HorizontalAlignment.Center });
+				ringLabel.Children.Add(new TextBlock { Text = $"{g.Util:F0}", FontSize = 20, FontWeight = FontWeights.Bold, FontFamily = new FontFamily("Consolas"), Foreground = new SolidColorBrush(Color.FromRgb(0xf2, 0xf6, 0xfa)), HorizontalAlignment = HorizontalAlignment.Center });
+				ringLabel.Children.Add(new TextBlock { Text = "利用率", FontSize = 9, Foreground = new SolidColorBrush(Color.FromRgb(0x8b, 0x9a, 0xa9)), HorizontalAlignment = HorizontalAlignment.Center });
 				ringWrap.Children.Add(ringLabel);
 				Grid.SetColumn(ringWrap, 0);
 				body.Children.Add(ringWrap);
@@ -10078,9 +10191,9 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 					Text = g.MemTotalMb > 0
 						? $"显存 {g.MemUsedMb / 1024.0:F1} / {g.MemTotalMb / 1024.0:F1} GB ({memPct:F0}%)"
 						: $"显存 {g.MemUsedMb / 1024.0:F1} GB",
-					FontSize = 11,
+					FontSize = 12,
 					FontFamily = new FontFamily("Consolas"),
-					Foreground = new SolidColorBrush(memPct >= 90 ? Color.FromRgb(0xff, 0x8a, 0x98) : Color.FromRgb(0x8e, 0x97, 0x9f)),
+					Foreground = new SolidColorBrush(memPct >= 90 ? Color.FromRgb(0xff, 0x8a, 0x98) : Color.FromRgb(0x8b, 0x9a, 0xa9)),
 				});
 				var memBar = CreateBar(memPct, memPct >= 90 ? Color.FromRgb(0xff, 0x5a, 0x6e) : memPct >= 70 ? Color.FromRgb(0xf5, 0xb5, 0x3d) : Color.FromRgb(0x34, 0xd3, 0x99), 5);
 				memBar.Margin = new Thickness(0, 3, 0, 8);
@@ -10089,8 +10202,8 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 				void Kv(string k, string v, System.Windows.Media.Color? c = null, string tip = null)
 				{
 					var sp = new StackPanel { Margin = new Thickness(0, 3, 10, 3) };
-					sp.Children.Add(new TextBlock { Text = k, FontSize = 10, Foreground = new SolidColorBrush(Color.FromRgb(0x8e, 0x97, 0x9f)) });
-					sp.Children.Add(new TextBlock { Text = v, FontSize = 12, FontFamily = new FontFamily("Consolas"), Foreground = new SolidColorBrush(c ?? Color.FromRgb(0xc7, 0xcd, 0xd3)) });
+					sp.Children.Add(new TextBlock { Text = k, FontSize = 11, Foreground = new SolidColorBrush(Color.FromRgb(0x8b, 0x9a, 0xa9)) });
+					sp.Children.Add(new TextBlock { Text = v, FontSize = 13, FontFamily = new FontFamily("Consolas"), Foreground = new SolidColorBrush(c ?? Color.FromRgb(0xc5, 0xcf, 0xda)) });
 					if (tip != null)
 					{
 						sp.ToolTip = tip;
@@ -10127,7 +10240,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			if (d.TryGetValue("cpu", out string vCpu) && double.TryParse(vCpu, out var cpuPct))
 			{
 				CpuBigVal.Text = cpuPct.ToString("F0");
-				CpuBigVal.Foreground = new SolidColorBrush(cpuPct >= 90 ? Color.FromRgb(0xff, 0x8a, 0x98) : cpuPct >= 70 ? Color.FromRgb(0xf8, 0xc9, 0x6a) : Color.FromRgb(0xee, 0xf1, 0xf3));
+				CpuBigVal.Foreground = new SolidColorBrush(cpuPct >= 90 ? Color.FromRgb(0xff, 0x8a, 0x98) : cpuPct >= 70 ? Color.FromRgb(0xf8, 0xc9, 0x6a) : Color.FromRgb(0xf2, 0xf6, 0xfa));
 			}
 			CpuHeadSub.Text = _cpuName;
 			CpuCoresHost.Children.Clear();
@@ -10139,12 +10252,12 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 					double v = _corePcts[i];
 					var col = v >= 90 ? Color.FromRgb(0xff, 0x5a, 0x6e) : v >= 70 ? Color.FromRgb(0xf5, 0xb5, 0x3d) : Color.FromRgb(0x34, 0xd3, 0x99);
 					var coreWrap = new StackPanel { Margin = new Thickness(1, 0, 1, 0), VerticalAlignment = VerticalAlignment.Bottom };
-					var barGrid = new Grid { Height = 46, VerticalAlignment = VerticalAlignment.Bottom, Background = new SolidColorBrush(Color.FromRgb(0x1d, 0x22, 0x26)) };
+					var barGrid = new Grid { Height = 46, VerticalAlignment = VerticalAlignment.Bottom, Background = new SolidColorBrush(Color.FromRgb(0x1a, 0x21, 0x2b)) };
 					barGrid.Children.Add(new Border { VerticalAlignment = VerticalAlignment.Bottom, Height = Math.Max(1, v / 100.0 * 46), Background = new SolidColorBrush(col) });
 					coreWrap.Children.Add(barGrid);
 					if (!dense)
 					{
-						coreWrap.Children.Add(new TextBlock { Text = i.ToString(), FontSize = 8, Foreground = new SolidColorBrush(Color.FromRgb(0x8e, 0x97, 0x9f)), HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 1, 0, 0) });
+						coreWrap.Children.Add(new TextBlock { Text = i.ToString(), FontSize = 8, Foreground = new SolidColorBrush(Color.FromRgb(0x8b, 0x9a, 0xa9)), HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 1, 0, 0) });
 					}
 					CpuCoresHost.Children.Add(coreWrap);
 				}
@@ -10188,7 +10301,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 					row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 					row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(150) });
 					DiskRowsHost.Children.Add(row);
-					var name = new TextBlock { Text = dr.Name, FontSize = 11, FontFamily = new FontFamily("Consolas"), Foreground = new SolidColorBrush(Color.FromRgb(0xc7, 0xcd, 0xd3)), VerticalAlignment = VerticalAlignment.Center };
+					var name = new TextBlock { Text = dr.Name, FontSize = 12, FontFamily = new FontFamily("Consolas"), Foreground = new SolidColorBrush(Color.FromRgb(0xc5, 0xcf, 0xda)), VerticalAlignment = VerticalAlignment.Center };
 					Grid.SetColumn(name, 0);
 					row.Children.Add(name);
 					var barWrap = CreateBar(pct, pct >= 90 ? Color.FromRgb(0xff, 0x5a, 0x6e) : pct >= 70 ? Color.FromRgb(0xf5, 0xb5, 0x3d) : Color.FromRgb(0x34, 0xd3, 0x99), 6);
@@ -10196,7 +10309,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 					barWrap.Margin = new Thickness(0, 0, 10, 0);
 					Grid.SetColumn(barWrap, 1);
 					row.Children.Add(barWrap);
-					var txt = new TextBlock { Text = $"{used:F0}G / {total:F0}G ({pct:F0}%)", FontSize = 11, FontFamily = new FontFamily("Consolas"), Foreground = new SolidColorBrush(Color.FromRgb(0x8e, 0x97, 0x9f)), VerticalAlignment = VerticalAlignment.Center, TextAlignment = TextAlignment.Right };
+					var txt = new TextBlock { Text = $"{used:F0}G / {total:F0}G ({pct:F0}%)", FontSize = 12, FontFamily = new FontFamily("Consolas"), Foreground = new SolidColorBrush(Color.FromRgb(0x8b, 0x9a, 0xa9)), VerticalAlignment = VerticalAlignment.Center, TextAlignment = TextAlignment.Right };
 					Grid.SetColumn(txt, 2);
 					row.Children.Add(txt);
 				}
@@ -10214,13 +10327,13 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 				row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(110) });
 				row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(110) });
 				NetRowsHost.Children.Add(row);
-				var n = new TextBlock { Text = name, FontSize = 11, FontFamily = new FontFamily("Consolas"), Foreground = new SolidColorBrush(Color.FromRgb(0xc7, 0xcd, 0xd3)), TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+				var n = new TextBlock { Text = name, FontSize = 12, FontFamily = new FontFamily("Consolas"), Foreground = new SolidColorBrush(Color.FromRgb(0xc5, 0xcf, 0xda)), TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
 				Grid.SetColumn(n, 0);
 				row.Children.Add(n);
-				var r = new TextBlock { Text = $"↓ {rx:F2} MB/s", FontSize = 11, FontFamily = new FontFamily("Consolas"), Foreground = new SolidColorBrush(Color.FromRgb(0x7c, 0xd7, 0xf7)), VerticalAlignment = VerticalAlignment.Center, TextAlignment = TextAlignment.Right };
+				var r = new TextBlock { Text = $"↓ {rx:F2} MB/s", FontSize = 12, FontFamily = new FontFamily("Consolas"), Foreground = new SolidColorBrush(Color.FromRgb(0x7c, 0xd0, 0xff)), VerticalAlignment = VerticalAlignment.Center, TextAlignment = TextAlignment.Right };
 				Grid.SetColumn(r, 1);
 				row.Children.Add(r);
-				var t = new TextBlock { Text = $"↑ {tx:F2} MB/s", FontSize = 11, FontFamily = new FontFamily("Consolas"), Foreground = new SolidColorBrush(Color.FromRgb(0x4a, 0xde, 0x80)), VerticalAlignment = VerticalAlignment.Center, TextAlignment = TextAlignment.Right };
+				var t = new TextBlock { Text = $"↑ {tx:F2} MB/s", FontSize = 12, FontFamily = new FontFamily("Consolas"), Foreground = new SolidColorBrush(Color.FromRgb(0x4a, 0xde, 0x80)), VerticalAlignment = VerticalAlignment.Center, TextAlignment = TextAlignment.Right };
 				Grid.SetColumn(t, 2);
 				row.Children.Add(t);
 			}
@@ -10232,7 +10345,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			SlotCardsHost.Children.Clear();
 			if (!llamaUp || slots.Count == 0)
 			{
-				SlotCardsHost.Children.Add(new TextBlock { Text = llamaUp ? "无活动槽位" : "llama 未启动", Foreground = new SolidColorBrush(Color.FromRgb(0x8e, 0x97, 0x9f)), FontSize = 12, Margin = new Thickness(0, 2, 0, 2) });
+				SlotCardsHost.Children.Add(new TextBlock { Text = llamaUp ? "无活动槽位" : "llama 未启动", Foreground = new SolidColorBrush(Color.FromRgb(0x8b, 0x9a, 0xa9)), FontSize = 13, Margin = new Thickness(0, 2, 0, 2) });
 				MonSlotSummary.Text = "";
 				return;
 			}
@@ -10245,7 +10358,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 				}
 				var card = new Border
 				{
-					Background = new SolidColorBrush(Color.FromRgb(0x1d, 0x22, 0x26)),
+					Background = new SolidColorBrush(Color.FromRgb(0x1a, 0x21, 0x2b)),
 					BorderBrush = new SolidColorBrush(Color.FromRgb(0x2a, 0x30, 0x36)),
 					BorderThickness = new Thickness(1),
 					CornerRadius = new CornerRadius(8),
@@ -10261,17 +10374,17 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 					Padding = new Thickness(10, 2, 10, 2),
 					VerticalAlignment = VerticalAlignment.Center,
 				};
-					badge.Child = new TextBlock { Text = x.Processing ? "处理中" : "空闲", FontSize = 11, Foreground = new SolidColorBrush(x.Processing ? Color.FromRgb(0x4a, 0xde, 0x80) : Color.FromRgb(0x8e, 0x97, 0x9f)) };
+					badge.Child = new TextBlock { Text = x.Processing ? "处理中" : "空闲", FontSize = 12, Foreground = new SolidColorBrush(x.Processing ? Color.FromRgb(0x4a, 0xde, 0x80) : Color.FromRgb(0x8b, 0x9a, 0xa9)) };
 				DockPanel.SetDock(badge, Dock.Right);
 				head.Children.Add(badge);
-				head.Children.Add(new TextBlock { Text = $"Slot {x.Id}", FontSize = 13, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(Color.FromRgb(0xee, 0xf1, 0xf3)) });
+				head.Children.Add(new TextBlock { Text = $"Slot {x.Id}", FontSize = 14, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(Color.FromRgb(0xf2, 0xf6, 0xfa)) });
 				root.Children.Add(head);
 				var grid = new UniformGrid { Columns = 2 };
 				void Kv(string k, string v, System.Windows.Media.Color? c = null)
 				{
 					var sp = new StackPanel { Margin = new Thickness(0, 2, 10, 2) };
-					sp.Children.Add(new TextBlock { Text = k, FontSize = 10, Foreground = new SolidColorBrush(Color.FromRgb(0x8e, 0x97, 0x9f)) });
-					sp.Children.Add(new TextBlock { Text = v, FontSize = 12, FontFamily = new FontFamily("Consolas"), Foreground = new SolidColorBrush(c ?? Color.FromRgb(0xc7, 0xcd, 0xd3)) });
+					sp.Children.Add(new TextBlock { Text = k, FontSize = 11, Foreground = new SolidColorBrush(Color.FromRgb(0x8b, 0x9a, 0xa9)) });
+					sp.Children.Add(new TextBlock { Text = v, FontSize = 13, FontFamily = new FontFamily("Consolas"), Foreground = new SolidColorBrush(c ?? Color.FromRgb(0xc5, 0xcf, 0xda)) });
 					grid.Children.Add(sp);
 				}
 				Kv("任务", x.TaskId.HasValue ? "#" + x.TaskId : "—");
@@ -10288,9 +10401,9 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 				root.Children.Add(new TextBlock
 				{
 					Text = $"gen {x.GenSpeed:0.#} t/s · prompt {x.PromptSpeed:0.#} t/s",
-					FontSize = 11,
+					FontSize = 12,
 					FontFamily = new FontFamily("Consolas"),
-					Foreground = new SolidColorBrush(Color.FromRgb(0xc7, 0xcd, 0xd3)),
+					Foreground = new SolidColorBrush(Color.FromRgb(0xc5, 0xcf, 0xda)),
 					Margin = new Thickness(0, 4, 0, 0),
 				});
 				card.Child = root;
@@ -10313,17 +10426,17 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			TrendCpu.StampsRef = _hCpu.Stamps();
 			TrendMem.StampsRef = _hRam.Stamps();
 			TrendNet.StampsRef = _hNet.Stamps();
-			TrendGen.SetSeries("tok/s", new List<(string, Color, double?[])> { ("生成", Color.FromRgb(0x7c, 0xd7, 0xf7), _hTps.Arr()) }, double.NaN, double.NaN);
+			TrendGen.SetSeries("tok/s", new List<(string, Color, double?[])> { ("生成", Color.FromRgb(0x7c, 0xd0, 0xff), _hTps.Arr()) }, double.NaN, double.NaN);
 			TrendPf.SetSeries("tok/s", new List<(string, Color, double?[])> { ("预填充", Color.FromRgb(0x4a, 0xde, 0x80), _hPf.Arr()) }, double.NaN, double.NaN);
 			TrendCtx.SetSeries("tokens", new List<(string, Color, double?[])> { ("上下文", Color.FromRgb(0xf5, 0xb5, 0x3d), _hCtx.Arr()) }, 0, ctxTotal > 0 ? ctxTotal : double.NaN);
-			TrendMtp.SetSeries("%", new List<(string, Color, double?[])> { ("接受率", Color.FromRgb(0x7c, 0xd7, 0xf7), _hMtp.Arr()) }, 0, 100);
-			TrendGpuUtil.SetSeries("%", new List<(string, Color, double?[])> { ("利用率", Color.FromRgb(0xf0, 0x88, 0x3e), _hGpuUtil.Arr()) }, 0, 100);
-			TrendGpuMem.SetSeries("GB", new List<(string, Color, double?[])> { ("显存", Color.FromRgb(0xf0, 0x88, 0x3e), _hGpuMem.Arr()) }, 0, double.NaN);
+			TrendMtp.SetSeries("%", new List<(string, Color, double?[])> { ("接受率", Color.FromRgb(0x7c, 0xd0, 0xff), _hMtp.Arr()) }, 0, 100);
+			TrendGpuUtil.SetSeries("%", new List<(string, Color, double?[])> { ("利用率", Color.FromRgb(0xf0, 0xa0, 0x4e), _hGpuUtil.Arr()) }, 0, 100);
+			TrendGpuMem.SetSeries("GB", new List<(string, Color, double?[])> { ("显存", Color.FromRgb(0xf0, 0xa0, 0x4e), _hGpuMem.Arr()) }, 0, double.NaN);
 			TrendGpuTemp.SetSeries("°C", new List<(string, Color, double?[])> { ("温度", Color.FromRgb(0xf5, 0xb5, 0x3d), _hTemp.Arr()) }, 0, 110);
 			TrendGpuPower.SetSeries("W", new List<(string, Color, double?[])> { ("功耗", Color.FromRgb(0xd2, 0x99, 0x22), _hPower.Arr()) }, 0, double.NaN);
 			TrendCpu.SetSeries("%", new List<(string, Color, double?[])> { ("CPU", Color.FromRgb(0x58, 0xa6, 0xff), _hCpu.Arr()) }, 0, 100);
 			TrendMem.SetSeries("GB", new List<(string, Color, double?[])> { ("内存", Color.FromRgb(0x58, 0xa6, 0xff), _hRam.Arr()) }, 0, double.NaN);
-			TrendNet.SetSeries("MB/s", new List<(string, Color, double?[])> { ("下行", Color.FromRgb(0x7c, 0xd7, 0xf7), _hNet.Arr()), ("上行", Color.FromRgb(0x4a, 0xde, 0x80), _hNetTx.Arr()) }, 0, double.NaN);
+			TrendNet.SetSeries("MB/s", new List<(string, Color, double?[])> { ("下行", Color.FromRgb(0x7c, 0xd0, 0xff), _hNet.Arr()), ("上行", Color.FromRgb(0x4a, 0xde, 0x80), _hNetTx.Arr()) }, 0, double.NaN);
 		}
 
 		if (d.TryGetValue("cpu_err", out string vCe))
@@ -10397,7 +10510,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 				BtnDshStop.IsEnabled = false;
 				BtnDshRestart.IsEnabled = BtnDshStop.IsEnabled;
 				LblDshStatus.Text = "● 已停止";
-				LblDshStatus.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(139, 148, 158));
+				LblDshStatus.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(166, 179, 194));
 				Log("--- 桌面壳已退出 ---");
 			}
 		}
@@ -10616,7 +10729,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		}
 		// 接管路径的日志续接：本面板启动过的日志文件还在且尾随已停（启动器重启后的接管）→ 从文件尾挂回，
 		// 不重放历史（startAtEnd），面板里只出现增量；接管边界写一行分隔，客户端日志游标(BootId 不变)自然续接
-		_logPending.Enqueue(("── DSH 接管 pid=" + pid + "（" + logPrefix + "）：控制续接，日志随源文件继续 ──", "INFO"));
+		_logPending.Enqueue(("── DSH 接管 pid=" + pid + "（" + logPrefix + "）：控制续接 ──", "INFO"));
 		if (_dshTailCts == null && _dshBootLogPath != null && File.Exists(_dshBootLogPath))
 		{
 			StartDshLogTailer(_dshBootLogPath, startAtEnd: true);
@@ -10650,8 +10763,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			else if (!v.Ok && trackerAlive && _lastRetakeWarnPid != pid2)
 			{
 				_lastRetakeWarnPid = pid2;
-				Log($"[接管] 3080 新进程 {pid2} 身份未确认（{v.Reason}），不接管——若它真是 DSH，" +
-					"以管理员身份运行启动器即可接管", "WARN");
+				Log($"[接管] 3080 新进程 {pid2} 身份未确认，未接管（{v.Reason}）", "WARN");
 			}
 		});
 	}
@@ -10729,7 +10841,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		_dshTracker = new ProcessTracker(newPid);
 		SaveState();
 		Log($"[接管] DSH 已自主重启 {oldPid}→{newPid}，进程控制续接");
-		_logPending.Enqueue(("── DSH 进程已更替 " + oldPid + "→" + newPid + "（活体接管；日志源同文件则继续）──", "INFO"));
+		_logPending.Enqueue(("── DSH 进程已更替 " + oldPid + "→" + newPid + "(活体接管) ──", "INFO"));
 		// 与 AttachDsh 同款兜底：尾随若已停而本面板日志文件还在 → 从文件尾挂回（不重放历史）
 		if (_dshTailCts == null && _dshBootLogPath != null && File.Exists(_dshBootLogPath))
 		{
@@ -10807,7 +10919,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		BtnLlamaRestart.IsEnabled = BtnLlamaStop.IsEnabled;
 		SetLlamaStatus("● 接管运行中", StatusGreen);
 		Log($"[接管] 检测到 llama-server(pid={pid}) 在端口 {SafeLlamaPort()} 运行（非本面板启动），已接管；「停止 Llama」可停它");
-		_logPending.Enqueue(("── llama 进程接管 pid=" + pid + "：API 监测继续"
+		_logPending.Enqueue(("── llama 接管 pid=" + pid + "：API 监测继续"
 			+ (freshInstance ? "，新实例采集基线已归零" : "") + " ──", "INFO"));
 		// 日志续接：方案里配了 --log-file 就从文件尾挂尾随（外部重启的 llama 只要仍写同一文件即无缝）
 		if (TryGetParamValue("log-file", out string lf) && !string.IsNullOrWhiteSpace(lf))
@@ -10818,7 +10930,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		}
 		else
 		{
-			Log("[接管] 当前方案未配 --log-file：接管实例无过程日志，仅 API 监测（要续接日志请在参数里配 --log-file）", "WARN");
+			Log("[接管] 未配 --log-file，无过程日志（配 --log-file 可续接）", "WARN");
 		}
 		SaveState();
 	}
@@ -11608,7 +11720,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 	private static void StyleTabButton(System.Windows.Controls.Button b, bool active)
 	{
 		b.Background = active ? new SolidColorBrush(System.Windows.Media.Color.FromRgb(22, 27, 34)) : System.Windows.Media.Brushes.Transparent;
-		b.Foreground = active ? System.Windows.Media.Brushes.White : new SolidColorBrush(System.Windows.Media.Color.FromRgb(139, 148, 158));
+		b.Foreground = active ? System.Windows.Media.Brushes.White : new SolidColorBrush(System.Windows.Media.Color.FromRgb(166, 179, 194));
 	}
 
 	// ── Node 环境：傻瓜式安装/更新/配置（一键部署，供 DSH 启动/重建使用）───────────────

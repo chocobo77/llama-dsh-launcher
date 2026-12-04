@@ -4,27 +4,27 @@
              StartupUri="MainWindow.xaml">
     <Application.Resources>
         <!-- GitHub Dark 主题色板 -->
-        <!-- Background: #0d1117 / #161b22 / #1a1a2e / #21262d -->
-        <!-- Text: #c9d1d9 (primary) / #8b949e (secondary) / #f0f6fc (bright) -->
-        <!-- Accent: #58a6ff (blue) / #238636 (green) / #da3633 (red) / #f0883e (orange) -->
+        <!-- Background: #10161d / #161d26 / #0f141a / #1e2733 -->
+        <!-- Text: #e9eef5 (primary) / #a6b3c2 (secondary) / #f0f6fc (bright) -->
+        <!-- Accent: #6cb2ff (blue) / #2ea458 (green) / #e5534b (red) / #f0a04e (orange) -->
 
         <Style TargetType="GroupBox">
-            <Setter Property="Foreground" Value="#c9d1d9"/>
-            <Setter Property="BorderBrush" Value="#30363d"/>
+            <Setter Property="Foreground" Value="#e9eef5"/>
+            <Setter Property="BorderBrush" Value="#26303c"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="Padding" Value="8"/>
             <Setter Property="Margin" Value="0,6,0,0"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="GroupBox">
-                        <Border Background="#161b22" CornerRadius="8" BorderBrush="{TemplateBinding BorderBrush}" 
+                        <Border Background="#161d26" CornerRadius="8" BorderBrush="{TemplateBinding BorderBrush}" 
                                 BorderThickness="{TemplateBinding BorderThickness}">
                             <Grid>
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="Auto"/>
                                     <RowDefinition Height="*"/>
                                 </Grid.RowDefinitions>
-                                <Border Grid.Row="0" Background="#21262d" CornerRadius="7,7,0,0" 
+                                <Border Grid.Row="0" Background="#1e2733" CornerRadius="7,7,0,0" 
                                         Padding="12,6" BorderBrush="{TemplateBinding BorderBrush}" 
                                         BorderThickness="1,1,1,0">
                                     <ContentPresenter ContentSource="Header" RecognizesAccessKey="True"/>
@@ -42,19 +42,19 @@
         </Style>
 
         <Style TargetType="TextBox" BasedOn="{x:Null}">
-            <Setter Property="Background" Value="#0d1117"/>
-            <Setter Property="Foreground" Value="#c9d1d9"/>
-            <Setter Property="BorderBrush" Value="#30363d"/>
+            <Setter Property="Background" Value="#10161d"/>
+            <Setter Property="Foreground" Value="#e9eef5"/>
+            <Setter Property="BorderBrush" Value="#26303c"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="Padding" Value="6,4"/>
             <Setter Property="FontFamily" Value="Segoe UI"/>
             <Setter Property="FontSize" Value="12"/>
-            <Setter Property="CaretBrush" Value="#c9d1d9"/>
-            <Setter Property="SelectionBrush" Value="#264f78"/>
+            <Setter Property="CaretBrush" Value="#e9eef5"/>
+            <Setter Property="SelectionBrush" Value="#2d4a6b"/>
             <Style.Triggers>
                 <!-- 禁用态: 不加触发会回落系统浅灰默认观感, 与暗色主题突兀 -->
                 <Trigger Property="IsEnabled" Value="False">
-                    <Setter Property="Background" Value="#161b22"/>
+                    <Setter Property="Background" Value="#161d26"/>
                     <Setter Property="Foreground" Value="#6e7681"/>
                 </Trigger>
             </Style.Triggers>
@@ -86,7 +86,7 @@
                                                         <Setter TargetName="ThumbBd" Property="Background" Value="#9ea7b3"/>
                                                     </Trigger>
                                                     <Trigger Property="IsDragging" Value="True">
-                                                        <Setter TargetName="ThumbBd" Property="Background" Value="#c9d1d9"/>
+                                                        <Setter TargetName="ThumbBd" Property="Background" Value="#e9eef5"/>
                                                     </Trigger>
                                                 </ControlTemplate.Triggers>
                                             </ControlTemplate>
@@ -109,9 +109,9 @@
         </Style>
 
         <Style TargetType="ComboBox" BasedOn="{x:Null}">
-            <Setter Property="Background" Value="#21262d"/>
-            <Setter Property="Foreground" Value="#c9d1d9"/>
-            <Setter Property="BorderBrush" Value="#30363d"/>
+            <Setter Property="Background" Value="#1e2733"/>
+            <Setter Property="Foreground" Value="#e9eef5"/>
+            <Setter Property="BorderBrush" Value="#26303c"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="Padding" Value="6,4"/>
             <Setter Property="Template">
@@ -141,13 +141,13 @@
                                 </ToggleButton.Template>
                             </ToggleButton>
                             <Path x:Name="arrow" Grid.Column="1" Width="10" Height="6" 
-                                  Data="M 0 0 L 5 6 L 10 0 Z" Fill="#c9d1d9" 
+                                  Data="M 0 0 L 5 6 L 10 0 Z" Fill="#e9eef5" 
                                   Margin="0,0,10,0" VerticalAlignment="Center"/>
                             <Popup x:Name="popup" IsOpen="{TemplateBinding IsDropDownOpen}"
                                    Placement="Bottom" AllowsTransparency="True"
                                    Focusable="False" PopupAnimation="Slide">
-                                <Border x:Name="dropDownBorder" Background="#161b22" 
-                                        BorderBrush="#30363d" BorderThickness="1" CornerRadius="4"
+                                <Border x:Name="dropDownBorder" Background="#161d26" 
+                                        BorderBrush="#26303c" BorderThickness="1" CornerRadius="4"
                                         MinWidth="{TemplateBinding ActualWidth}"
                                         MaxHeight="{TemplateBinding MaxDropDownHeight}">
                                     <ScrollViewer MaxHeight="300">
@@ -158,10 +158,10 @@
                         </Grid>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="border" Property="BorderBrush" Value="#58a6ff"/>
+                                <Setter TargetName="border" Property="BorderBrush" Value="#6cb2ff"/>
                             </Trigger>
                             <Trigger Property="IsDropDownOpen" Value="True">
-                                <Setter TargetName="border" Property="BorderBrush" Value="#58a6ff"/>
+                                <Setter TargetName="border" Property="BorderBrush" Value="#6cb2ff"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -171,7 +171,7 @@
 
         <!-- ComboBoxItem 样式 - 修复下拉项对比度 -->
         <Style TargetType="ComboBoxItem">
-            <Setter Property="Foreground" Value="#c9d1d9"/>
+            <Setter Property="Foreground" Value="#e9eef5"/>
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="Padding" Value="8,6"/>
             <Setter Property="FontSize" Value="12"/>
@@ -184,13 +184,13 @@
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsHighlighted" Value="True">
-                                <Setter TargetName="border" Property="Background" Value="#1f6feb33"/>
+                                <Setter TargetName="border" Property="Background" Value="#3574ef33"/>
                             </Trigger>
                             <Trigger Property="IsSelected" Value="True">
-                                <Setter TargetName="border" Property="Background" Value="#1f6feb55"/>
+                                <Setter TargetName="border" Property="Background" Value="#3574ef55"/>
                             </Trigger>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="border" Property="Background" Value="#30363d"/>
+                                <Setter TargetName="border" Property="Background" Value="#26303c"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -199,7 +199,7 @@
         </Style>
 
         <Style TargetType="CheckBox" BasedOn="{x:Null}">
-            <Setter Property="Foreground" Value="#c9d1d9"/>
+            <Setter Property="Foreground" Value="#e9eef5"/>
             <Setter Property="FontSize" Value="12"/>
         </Style>
 
@@ -208,9 +208,9 @@
         <Style TargetType="Button" BasedOn="{x:Null}">
             <Setter Property="Padding" Value="12,7"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Background" Value="#21262d"/>
-            <Setter Property="Foreground" Value="#c9d1d9"/>
-            <Setter Property="BorderBrush" Value="#30363d"/>
+            <Setter Property="Background" Value="#1e2733"/>
+            <Setter Property="Foreground" Value="#e9eef5"/>
+            <Setter Property="BorderBrush" Value="#26303c"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="FontSize" Value="12"/>
             <Setter Property="Cursor" Value="Hand"/>
@@ -230,7 +230,7 @@
                         </Grid>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="border" Property="BorderBrush" Value="#8b949e"/>
+                                <Setter TargetName="border" Property="BorderBrush" Value="#a6b3c2"/>
                                 <Setter TargetName="hoverOv" Property="Opacity" Value="0.06"/>
                             </Trigger>
                             <Trigger Property="IsPressed" Value="True">
@@ -247,14 +247,14 @@
         </Style>
 
         <Style TargetType="Label" BasedOn="{x:Null}">
-            <Setter Property="Foreground" Value="#c9d1d9"/>
+            <Setter Property="Foreground" Value="#e9eef5"/>
             <Setter Property="FontSize" Value="12"/>
         </Style>
 
         <Style TargetType="ToolTip" BasedOn="{x:Null}">
             <Setter Property="Background" Value="#1c2128"/>
-            <Setter Property="Foreground" Value="#c9d1d9"/>
-            <Setter Property="BorderBrush" Value="#30363d"/>
+            <Setter Property="Foreground" Value="#e9eef5"/>
+            <Setter Property="BorderBrush" Value="#26303c"/>
             <Setter Property="Padding" Value="8"/>
             <!-- 超长 tooltip 限宽自动换行, 不再撑满整屏宽 -->
             <Setter Property="MaxWidth" Value="460"/>
@@ -274,13 +274,13 @@
         </Style>
 
         <Style TargetType="Expander">
-            <Setter Property="Foreground" Value="#c9d1d9"/>
+            <Setter Property="Foreground" Value="#e9eef5"/>
             <Setter Property="FontSize" Value="12"/>
             <Setter Property="Margin" Value="0,4,0,0"/>
         </Style>
 
         <Style TargetType="TextBlock">
-            <Setter Property="Foreground" Value="#c9d1d9"/>
+            <Setter Property="Foreground" Value="#e9eef5"/>
         </Style>
     </Application.Resources>
 </Application>
