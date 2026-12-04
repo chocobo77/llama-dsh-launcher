@@ -258,6 +258,63 @@ function applyProfile(p) {
   updateCustomPreview();
   depEval();
   updateArgEcho();
+  syncLanPanel();
+}
+
+/* --------------------------- 局域网共享(CS LanShare 同语义) --------------------------- */
+let _syncingLanKey = false;
+function lanSharedNow() {
+  const d = SCHEMA.params.find(x => x.role === "host");
+  return !!d && !!UI_VAL["host"]?.Enabled && String(UI_VAL["host"].Value).trim() === "0.0.0.0";
+}
+function llamaPortNow() { return String(UI_VAL["port"]?.Value || "1234").trim(); }
+function syncLanPanel() {
+  const btn = $("btnLanShare"), keyIn = $("inLanApiKey"), hint = $("lblLanHint");
+  if (!btn || !keyIn || !hint) return;
+  const shared = lanSharedNow();
+  btn.textContent = shared ? "⏹ 停止共享" : "🌐 共享到局域网";
+  btn.classList.toggle("on", shared);
+  const kd = SCHEMA.params.find(x => x.flag === "api-key");
+  let key = "";
+  if (kd && UI_VAL["api-key"]?.Enabled) key = String(UI_VAL["api-key"].Value || "");
+  _syncingLanKey = true;
+  try { if (keyIn.value !== key) keyIn.value = key; } finally { _syncingLanKey = false; }
+  const port = llamaPortNow();
+  const ip = (LAST_STATUS && LAST_STATUS.lan_ip) || "127.0.0.1";
+  if (shared) {
+    hint.textContent = "✅ 已共享（重启 Llama 后生效）：局域网设备用 http://" + ip + ":" + port +
+      "/v1 （OpenAI 兼容）访问" + (key.length === 0
+        ? "；⚠ 未设 API 密钥——同网段任何设备无需认证即可调用，建议上方填写" : "；已启用 API 密钥认证");
+    hint.className = "lanHint " + (key.length === 0 ? "warn" : "ok");
+  } else {
+    hint.textContent = "当前仅本机可访问（http://127.0.0.1:" + port + "）。点右上「共享到局域网」= llama.cpp --host 0.0.0.0（重启 Llama 后生效）";
+    hint.className = "lanHint";
+  }
+}
+async function lanShareToggle() {
+  if (!SCHEMA.params.find(x => x.role === "host")) {
+    showNotice("参数面板缺 host 参数（llama_params.yml 版本过旧），无法切换。", "error"); return;
+  }
+  const turnOn = !lanSharedNow();
+  UI_VAL["host"] = { Enabled: true, Value: turnOn ? "0.0.0.0" : "127.0.0.1" };
+  if (turnOn) {
+    logLine("--- [局域网] 已共享 llama API（--host 0.0.0.0）。同网段设备用 http://<本机IP>:" + llamaPortNow() + " 访问（OpenAI 兼容 /v1）；建议设置 API 密钥 ---");
+    if (llamaBusyNow()) showNotice("已共享，重启 Llama 生效。务必设置 API 密钥。", "warn");
+  } else {
+    logLine("--- [局域网] 已恢复仅本机访问（127.0.0.1）---");
+    if (llamaBusyNow()) showNotice("已恢复仅本机访问，重启 Llama 后生效。");
+  }
+  renderCurrentSubgroup();
+  syncLanPanel();
+  schedulePreview();
+}
+function lanKeyChanged() {
+  if (_syncingLanKey) return;
+  // 空值 = 取消勾选(不再发射 --api-key); 有值 = 勾选并镜像进参数控件
+  UI_VAL["api-key"] = { Enabled: $("inLanApiKey").value.length > 0, Value: $("inLanApiKey").value };
+  renderCurrentSubgroup();
+  syncLanPanel();
+  schedulePreview();
 }
 
 function renderCurrentSubgroup() {
@@ -390,6 +447,10 @@ function applyParamFilter() {
     $("paramBreadcrumb").innerHTML =
       `🔍 "${mEsc(q)}" · 命中 ${hits.length} 个参数 / ${cats.size} 个分类`;
     host.innerHTML = "";
+    if (!hits.length) {
+      host.innerHTML = `<div class="filterHit" style="opacity:.6">没有匹配 "${mEsc(q)}" 的参数</div>`;
+      return;
+    }
     for (const d of hits) {
       const div = document.createElement("div");
       div.className = "filterHit";
@@ -592,6 +653,7 @@ function setStatus(el, st) {
     running: ["● 运行中", "st-run"], running_admin: ["● 运行中(提权)", "st-run"],
     taken_over: ["● 接管运行中", "st-run"], starting: ["● 启动中...", "st-start"],
     rebuilding: ["🔨 Rebuilding...", "st-start"], stopped: ["● 已停止", "st-stop"],
+    restarting: ["● 重启中…", "st-start"], stopping: ["● 停止中...", "st-start"],
     failed: ["● 启动失败", "st-fail"], crashed: ["● 启动失败/崩溃", "st-fail"],
     // 进程还在(杀不掉, 常见于以 root 启动): 不能显示成"已停止", 也不能点亮 Start
     stop_failed: ["⚠ 停止失败(进程仍在)", "st-fail"],
@@ -599,18 +661,29 @@ function setStatus(el, st) {
   const [t, c] = map[st] || map.stopped;
   el.textContent = t; el.className = "status " + c;
 }
+let LAST_STATUS = null;
+function llamaBusyNow() {
+  return !!LAST_STATUS && ["running", "starting", "taken_over", "stop_failed"].includes(LAST_STATUS.llama.status);
+}
+function dshBusyNow() {
+  return !!LAST_STATUS && ["running", "running_admin", "starting", "taken_over", "rebuilding",
+                           "stop_failed"].includes(LAST_STATUS.dsh.status);
+}
 async function pollStatus() {
   let s;
   try { s = await api("status"); } catch (e) { return; }
+  LAST_STATUS = s;
   setStatus($("lblLlamaStatus"), s.llama.status);
   setStatus($("lblDshStatus"), s.dsh.rebuilding ? "rebuilding" : s.dsh.status);
   const llamaBusy = ["running", "starting", "taken_over", "stop_failed"].includes(s.llama.status);
   $("btnLlamaStart").disabled = llamaBusy;
   $("btnLlamaStop").disabled = !llamaBusy;
+  $("btnLlamaRestart").disabled = !llamaBusy || RESTART_BUSY.llama;
   const dshBusy = ["running", "running_admin", "starting", "taken_over", "rebuilding",
                    "stop_failed"].includes(s.dsh.status);
   $("btnDshStart").disabled = dshBusy;
   $("btnDshStop").disabled = !dshBusy;
+  $("btnDshRestart").disabled = !dshBusy || RESTART_BUSY.dsh;
   // 与 Windows v1.2.2 对齐: 打开 Web 不跟运行态走(方式决定可用性;Linux 无桌面壳方式 → 常驻可点)。
   // host 未运行时浏览器显示无法连接页, 即如实反馈。
   $("btnOpenDsh").disabled = false;
@@ -814,6 +887,15 @@ function renderPhaseCard(m) {
   const s1l = $("stat1Lbl"), s1v = $("stat1Val"), s2l = $("stat2Lbl"), s2v = $("stat2Val"),
         s3l = $("stat3Lbl"), s3v = $("stat3Val");
   const bar = $("monBar");
+  /* CS SetMonBar 同语义: 条只摆真实量, 上方标签声明当前语义; 进度不可知就摆上下文占用,
+     再不可知就空条 —— 绝不摆写死的假进度(原实现"生成中无上限"写死 40%, 正是被点名删掉的那种)。 */
+  const TONE_INFO = "#3aa9ff", TONE_ACCENT = "#34d399", TONE_ACCENT2 = "#24946b";
+  const setMonBar = (caption, tone, pct) => {
+    $("monBarCaption").textContent = pct == null ? "" : caption;
+    bar.style.background = tone;
+    bar.style.width = pct == null ? "0" : Math.max(0, Math.min(100, pct)).toFixed(1) + "%";
+  };
+  const ctxPct = m.ctx.total > 0 && m.ctx.used >= 0 ? Math.min(100.0, m.ctx.used * 100.0 / m.ctx.total) : null;
   const cacheHit = act && act.n_prompt_tokens > 0 && act.n_prompt_cache > 0
     ? ` · 缓存命中 ${Math.min(100, act.n_prompt_cache * 100 / act.n_prompt_tokens).toFixed(1)}%` : "";
   const ctxTxt = `上下文 ${m.ctx.used >= 0 ? fmtTok(m.ctx.used) : "—"}/${m.ctx.total > 0 ? fmtTok(m.ctx.total) : "—"}${m.ctx.pct != null ? " (" + m.ctx.pct + "%)" : ""}`;
@@ -828,9 +910,12 @@ function renderPhaseCard(m) {
     s3 = m.progress?.prompt_elapsed ?? 0;
     s1v.className = "statval c-cyan"; s2v.className = "statval c-cyan"; s3v.className = "statval c-light";
     s1v.textContent = fmtTok(s1); s2v.textContent = fmtN(s2) + " t/s"; s3v.textContent = fmtN(s3) + "s";
-    const prog = (m.progress?.prompt_progress ?? 0) * 100;
-    bar.style.width = prog.toFixed(1) + "%";
-    bar.style.background = "#f5b53d";
+    // Prompt 预填充进度(slots) → 拿不到真进度时 fallback 上下文占用 → 空条
+    if (m.progress?.prompt_progress != null) {
+      setMonBar("Prompt 预填充进度", TONE_INFO, m.progress.prompt_progress * 100.0);
+    } else {
+      setMonBar("上下文占用", TONE_ACCENT, ctxPct);
+    }
     const eta = (m.progress?.prompt_progress != null && m.progress.prompt_progress > 0 && m.gen_detail?.log_prompt)
       ? fmtEta((1 - m.progress.prompt_progress) * m.progress.prompt_total / m.gen_detail.log_prompt) : "—";
     setTxt("monPhaseLabel", `Prompt 处理中 · 任务 #${m.task ?? "—"}`);
@@ -844,12 +929,13 @@ function renderPhaseCard(m) {
     s1v.textContent = fmtTok(s1); s2v.textContent = fmtN(s2) + " t/s"; s3v.textContent = fmtN(s3) + " t/s";
     if (act && act.n_remain > 0 && act.n_decoded != null) {
       const pct = Math.min(100, act.n_decoded * 100 / (act.n_decoded + act.n_remain));
-      bar.style.width = pct.toFixed(1) + "%";
+      setMonBar("生成配额进度", TONE_INFO, pct);
       const eta = m.speeds?.gen > 0 ? fmtEta(act.n_remain / m.speeds.gen) : "—";
       setTxt("monPhaseDetail", `剩余 ${fmtTok(act.n_remain)} tokens · ${ctxTxt} · 预计完成 ${eta}${cacheHit}`);
     } else {
-      bar.style.width = "40%"; bar.style.background = "var(--cyan)";  // 不定态
-      setTxt("monPhaseDetail", `${ctxTxt}${cacheHit}`);
+      // 没设 token 上限(最常见): 摆上下文占用(随生成真实上升, 与右标签同源)
+      setMonBar("上下文占用", TONE_ACCENT, ctxPct);
+      setTxt("monPhaseDetail", `剩余 不限 tokens · ${ctxTxt} · 预计完成 —${cacheHit}`);
     }
     setTxt("monPhaseLabel", `生成中 · 任务 #${m.task?.task_id ?? act?.task_id ?? "—"}`);
   } else {
@@ -859,7 +945,8 @@ function renderPhaseCard(m) {
     s3 = m.ctx.used >= 0 ? m.ctx.used : 0;
     s1v.className = "statval c-cyan"; s2v.className = "statval c-cyan"; s3v.className = "statval c-light";
     s1v.textContent = fmtTok(s1); s2v.textContent = fmtN(s2) + " t/s"; s3v.textContent = fmtTok(s3);
-    bar.style.width = "0";
+    // 空闲: 暗绿摆上次任务的上下文占用(退隐色); 没有记录就空条
+    setMonBar(m.llama_alive ? "上下文占用" : "", TONE_ACCENT2, m.llama_alive ? ctxPct : null);
     if (m.breaker_triggered) {
       setTxt("monPhaseLabel", "已熔断");
       setTxt("monPhaseDetail", "显存使用超限,已自动停止 Llama");
@@ -1220,10 +1307,26 @@ async function pollNodeEnv() {
   try {
     const st = await api("node/status", {}, 45000);   // latest_v24 首查要走网络(两个源各 20s)
     const n = st.node24 || {};
-    setTxt("lblNodeStatus", `node: ${n.path ? (n.version || "版本未知") + " (" + n.path + ")" : "未安装"}${st.version_unknown ? " ⚠ 探测失败" : ""}`);
+    const latest = st.latest_v24 || "";
+    const cmp = (a, b) => { const x = String(a).replace(/^v/, "").split(".").map(Number), y = String(b).replace(/^v/, "").split(".").map(Number);
+      for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0); } return 0; };
+    let nodeTxt;
+    if (n.path) {
+      nodeTxt = "✅ Node " + (n.version || "版本未知");
+      if (latest && cmp(latest, n.version) > 0) nodeTxt += "  ·  ⬆ 可更新";
+      nodeTxt += " — " + n.path;
+    } else if (st.any_node && st.any_node.path) {
+      nodeTxt = "⚠️ 当前 node " + (st.any_node.version || "?") + " 不满足要求（DSH 需要 v24+）— " + st.any_node.path;
+    } else {
+      nodeTxt = "❌ 未找到 Node（DSH 启动/重建必需）";
+    }
+    if (st.version_unknown) nodeTxt += "  ⚠ 版本探测失败";
+    setTxt("lblNodeStatus", nodeTxt);
     const p = st.pnpm || {};
-    setTxt("lblPnpmStatus", `pnpm: ${p.path ? (p.version || "?") + " (" + p.path + ")" : "未安装"}`);
-    setTxt("lblLatestStatus", `最新 v24: ${st.latest_v24 || "—(网络不可达)"}`);
+    setTxt("lblPnpmStatus", p.path ? "✅ pnpm " + (p.version || "?") + " — " + p.path
+      : "❌ 未找到 pnpm（插件安装/升级必需，可用下方按钮一并安装）");
+    setTxt("lblLatestStatus", latest ? ("最新 v24.x: " + latest + (n.path && cmp(latest, n.version) <= 0 ? "  ·  当前已是最新" : ""))
+      : "未能查询最新 v24.x 版本号（网络不可用或镜像不可达）");
   } catch (e) { /* ignore */ }
 }
 async function pollJobInto(id, logEl, seen) {
@@ -1403,6 +1506,146 @@ async function _startLlamaInner() {
   }
 }
 
+/* 停止/重启(CS StopLlama_Click / RestartLlama_Click / RestartDsh_Click 同语义):
+   停止要确认; 重启 = 等彻底退出(超时后重探真实状态)再按当前参数重拉(确认弹窗会再出一次)。 */
+const RESTART_BUSY = { llama: false, dsh: false };
+async function stopLlama() {
+  if (!llamaBusyNow()) return;
+  const v = await showModal({
+    title: "停止 Llama", body: mEsc("确定要停止 Llama 服务吗？\n\n正在生成的内容会中断，模型加载/推理进度将丢失。"),
+    buttons: [{ label: "取消", value: null }, { label: "停止", cls: "danger", value: "yes" }]
+  });
+  if (v !== "yes") return;
+  setStatus($("lblLlamaStatus"), "stopping");
+  const r = await api("llama/stop", {}, 30000);   // 停止链最坏 ≈13s(端口探针 10s + 杀树 3s)
+  if (r.status === "stop_failed") showNotice("Llama 未能停止(进程仍在), 可再次点停止或手动结束进程", "error");
+  await pollStatus();
+}
+async function waitGone(kind, timeoutMs) {
+  const t0 = Date.now();
+  for (;;) {
+    let s; try { s = await api("status"); } catch (e) { s = null; }
+    if (s) {
+      LAST_STATUS = s;
+      const busy = kind === "llama" ? llamaBusyNow() : dshBusyNow();
+      if (!busy) return true;
+    }
+    if (Date.now() - t0 > timeoutMs) return false;
+    await new Promise(r => setTimeout(r, 500));
+  }
+}
+async function restartLlama() {
+  if (RESTART_BUSY.llama) return;
+  const v = await showModal({
+    title: "重启 Llama", body: mEsc("停止后立即按当前参数重启。\n\n正在生成的内容会中断，模型加载/推理进度将丢失。"),
+    buttons: [{ label: "取消", value: null }, { label: "重启", cls: "primary", value: "yes" }]
+  });
+  if (v !== "yes") return;
+  RESTART_BUSY.llama = true;
+  $("btnLlamaStart").disabled = $("btnLlamaStop").disabled = $("btnLlamaRestart").disabled = true;
+  try {
+    if (llamaBusyNow()) {
+      logLine("--- [重启] 停止 Llama（等待彻底退出）…");
+      setStatus($("lblLlamaStatus"), "restarting");
+      await api("llama/stop", {}, 30000);
+      // 超时兜底: stop 有"进程恰在检查与停止之间自行退出"的早退分支, 无界等待会让重启永久卡死
+      const stopped = await waitGone("llama", 25000);
+      if (!stopped) {
+        logLine("--- [重启] Llama 未能在 20 秒内退出，已取消重启（可再次点停止后重启）---");
+        showNotice("Llama 未能停止, 已取消重启", "error");
+        return;
+      }
+    }
+    logLine("--- [重启] 启动 Llama …");
+    await startLlama();
+  } catch (e) { showNotice("重启失败: " + (e.message || e), "error"); }
+  finally { RESTART_BUSY.llama = false; await pollStatus(); }
+}
+async function restartDsh() {
+  if (RESTART_BUSY.dsh) return;
+  const v = await showModal({
+    title: "重启 DSH", body: mEsc("全部停止后按当前界面方式重新拉起 DSH。\n\n确认重启?"),
+    buttons: [{ label: "取消", value: null }, { label: "重启", cls: "primary", value: "yes" }]
+  });
+  if (v !== "yes") return;
+  RESTART_BUSY.dsh = true;
+  $("btnDshStart").disabled = $("btnDshStop").disabled = $("btnDshRestart").disabled = true;
+  try {
+    if (dshBusyNow()) {
+      logLine("--- [重启] 停止 DSH（等待彻底退出）…");
+      setStatus($("lblDshStatus"), "restarting");
+      await api("dsh/stop", {}, 30000);
+      const stopped = await waitGone("dsh", 40000);
+      if (!stopped) {
+        logLine("--- [重启] DSH 未能在 30 秒内退出，已取消重启（可再次点停止后重启）---");
+        showNotice("DSH 未能停止, 已取消重启", "error");
+        return;
+      }
+    }
+    logLine("--- [重启] 启动 DSH …");
+    await startDsh();
+  } catch (e) { showNotice("重启失败: " + (e.message || e), "error"); }
+  finally { RESTART_BUSY.dsh = false; await pollStatus(); }
+}
+/* 📷 监测页截图(CS Snapshot_Click 同语义): 页面把监测区矩形发给服务 → 窗口壳(WebKit)原生快照
+   裁剪成 PNG 存「图片」目录。纯浏览器模式(无窗口壳)拿不到原生快照 —— 浏览器禁止导出
+   foreignObject 画布 —— 回落为下载 SVG 矢量快照(内容相同, 矢量可无限放大)。 */
+function _tsPad(n) { return String(n).padStart(2, "0"); }
+async function snapshotMonitor() {
+  if (MON_TAB !== "mon") $("mainTabMon").click();
+  const scroller = $("monitorRoot");
+  scroller.scrollTop = 0;
+  await new Promise(r => setTimeout(r, 450));     // 等标签切换/滚动/一拍渲染落定
+  const rc = $("monitorRoot").getBoundingClientRect();
+  const j = await api("snapshot", { x: rc.left + window.scrollX, y: rc.top + window.scrollY,
+                                    w: rc.width, h: rc.height });
+  if (j.error) { showNotice("截图请求失败: " + j.error, "error"); return; }
+  const t0 = Date.now();
+  while (Date.now() - t0 < 6000) {
+    await new Promise(r => setTimeout(r, 500));
+    const r = await api("snapshot", { poll: true });
+    if (r.done) {
+      if (r.ok) { logLine("已保存监测快照: " + r.path); showNotice("已保存监测快照: " + r.path, "success"); }
+      else if (r.fallback === "svg") return snapshotSvgFallback(r.error || "");
+      else showNotice("保存监测快照失败: " + (r.error || ""), "error");
+      return;
+    }
+  }
+  // 无窗口壳(纯浏览器模式): 回落 SVG 矢量快照
+  return snapshotSvgFallback("");
+}
+
+/* 矢量快照回落: 无窗口壳, 或窗口壳缺 python3-gi-cairo 导不出 PNG */
+async function snapshotSvgFallback(why) {
+  const rc = $("monitorRoot").getBoundingClientRect();
+  const snap = $("monitorRoot").cloneNode(true);
+  const src = $("monitorRoot").querySelectorAll("*"), dst = snap.querySelectorAll("*");
+  const PROPS = ["display", "position", "color", "background-color", "font-size", "font-weight",
+    "font-family", "line-height", "border", "border-radius", "padding", "margin", "width", "height",
+    "flex", "flex-direction", "flex-wrap", "gap", "grid-template-columns", "align-items",
+    "justify-content", "overflow", "text-align", "white-space", "min-height", "min-width", "opacity"];
+  for (let i = 0; i < src.length; i++) {
+    const cs = getComputedStyle(src[i]);
+    let t = "";
+    for (const p of PROPS) { const v = cs.getPropertyValue(p); if (v) t += p + ":" + v + ";"; }
+    dst[i].setAttribute("style", t);
+    if (src[i] instanceof SVGElement) dst[i].setAttribute("style", t + "fill:" + cs.fill + ";stroke:" + cs.stroke + ";");
+  }
+  const W = Math.ceil(rc.width), H = Math.ceil($("monitorRoot").scrollHeight);
+  snap.style.cssText += ";width:" + W + "px;height:" + H + "px;overflow:visible;max-height:none;background:" +
+    getComputedStyle(document.body).backgroundColor;
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '">' +
+    '<foreignObject width="100%" height="100%">' + new XMLSerializer().serializeToString(snap) + "</foreignObject></svg>";
+  const ts = new Date();
+  const name = "monitor-" + ts.getFullYear() + _tsPad(ts.getMonth() + 1) + _tsPad(ts.getDate()) + "-" +
+    _tsPad(ts.getHours()) + _tsPad(ts.getMinutes()) + _tsPad(ts.getSeconds()) + ".svg";
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml;charset=utf-8" }));
+  a.download = name; a.click();
+  logLine("已保存监测快照(矢量): " + name);
+  showNotice("已保存矢量快照 " + name + "。" + (why ? " " + why + "。" : "浏览器模式无原生截图能力, 窗口模式下为 PNG。"), "warn");
+}
+
 async function startDsh() {
   if (START_BUSY) return;
   START_BUSY = true;
@@ -1564,16 +1807,23 @@ async function scanLlamaInstalls() {
     const info = `${h.dir}${h.build ? " · b" + h.build : ""}` +
       `${h.is_git_checkout ? " · git checkout" + (h.repo ? ": " + h.repo : "") : ""}` +
       `${h.already_registered ? " · 已登记" : ""}`;
-    row.innerHTML = `<input type="checkbox" ${h.already_registered ? "disabled" : ""}>
-      <input type="text" class="scanName" value="${mEsc(h.name)}">
+    row.innerHTML = `<input type="checkbox" ${h.already_registered ? "disabled" : "checked"}>
+      <input type="text" class="scanName" value="${mEsc(h.name)}" ${h.already_registered ? "disabled" : ""}>
       <span class="scanInfo" title="${mEsc(h.dir)}">${mEsc(info)}</span>`;
     rows.push({ hit: h, row });
     box.appendChild(row);
   }
+  const unreg = hits.filter(h => !h.already_registered).length;
+  const head = document.createElement("div");
+  head.className = "tiny";
+  head.style.marginBottom = "6px";
+  head.textContent = `发现 ${hits.length} 处引擎安装（未登记 ${unreg} 处）。勾选要登记为版本的项：`;
+  head.innerHTML += `<div style="margin-top:4px;color:var(--weak)">登记只加进版本列表、不复制/移动任何文件，也不切换当前选中的版本；Llama 运行中可登记。git checkout 目录（fork 自建）不适用预编译「检查更新」覆盖，其更新方式是 git pull 后重建。</div>`;
+  box.insertBefore(head, box.firstChild);
   const v = await showModal({
-    title: "扫描到 " + hits.length + " 处 llama-server 安装",
+    title: "扫描本机引擎安装",
     extra: box,
-    buttons: [{ label: "取消", value: "no" }, { label: "登记选中的变体", cls: "primary", value: "yes" }]
+    buttons: [{ label: "取消", value: "no" }, { label: `✓ 登记所选 (${unreg})`, cls: "primary", value: "yes" }]
   });
   if (v !== "yes") return;
   let added = 0; const errs = []; let picked = 0;
@@ -1581,10 +1831,17 @@ async function scanLlamaInstalls() {
     const cb = row.querySelector("input[type=checkbox]");
     if (!cb.checked) continue;
     picked++;
-    const name = row.querySelector(".scanName").value.trim();
+    // 名称去重(CS UniqueVariantName): 冲突追加「 (2)」「 (3)」
+    let name = row.querySelector(".scanName").value.trim();
     if (!name) { errs.push("(未命名): 名称不能为空"); continue; }
+    const taken = new Set((PROF.LlamaVariants || []).map(x => x.Name));
+    if (taken.has(name)) {
+      let n = 2; while (taken.has(name + " (" + n + ")")) n++;
+      name = name + " (" + n + ")";
+    }
+    logLine(`[变体] 扫描登记「${name}」→ ${hit.dir}（仓库 ${hit.repo || "ggml-org/llama.cpp"}）`);
     const r = await api("toolchains/add_installed",
-      { profile: collectProfile(), name, dir: hit.dir, repo: hit.repo || "" });
+      { profile: collectProfile(), name, dir: hit.dir, repo: hit.repo || "", activate: false });
     if (r.error) errs.push(name + ": " + String(r.error).split("\n")[0]);
     else added++;
   }
@@ -1592,6 +1849,101 @@ async function scanLlamaInstalls() {
   if (!picked) { showNotice("没有勾选任何条目, 未登记"); return; }
   if (errs.length) showNotice(`已登记 ${added} 个; ${errs.length} 个失败:\n${errs.join("\n")}`, "warn");
   else if (added) showNotice(`已登记 ${added} 个变体`, "success");
+}
+
+/* 模型自动填充(CS AutoFill 同语义): alias 只在为空或仍等于上次自动值时覆盖(用户手改过的不动);
+   目录/分片/safetensors 提示; 同目录恰有 1 个 mmproj*.gguf 且 mmproj 框为空时自动关联。 */
+let _lastAutoAlias = "";
+async function autoFillModel() {
+  const raw = $("inModel").value.trim();
+  const base = raw.split(/[\\/]/).pop() || "";
+  const stem = base.replace(/\.[^.]+$/, "");
+  const aliasD = SCHEMA.params.find(x => x.role === "alias");
+  if (aliasD && stem) {
+    const cur = String(UI_VAL["alias"]?.Value ?? "");
+    if (!cur || cur === _lastAutoAlias) {
+      UI_VAL["alias"] = { Enabled: true, Value: stem };
+      _lastAutoAlias = stem;
+      const el = $("pv_" + cssId("alias"));
+      if (el) el.value = stem;
+      schedulePreview();
+    }
+  }
+  const hints = [];
+  if (/\.safetensors$/i.test(base)) {
+    hints.push(`[提示] ${base} 是 safetensors, 需先转 GGUF: python convert_hf_to_gguf.py "<目录>" --outfile model.gguf`);
+  } else if (/-\d{5}-of-\d{5}\.gguf$/i.test(base)) {
+    hints.push(`[提示] 检测到分片 GGUF: llama.cpp 会自动加载同目录其余分片，请勿移动/改名`);
+  }
+  // mmproj 自动关联: 仅当 mmproj 路径框为空
+  if (raw && !$("inMmproj").value.trim()) {
+    try {
+      const dirPath = raw.includes("/") ? raw.slice(0, raw.lastIndexOf("/")) : ".";
+      const b = await api("browse", { path: dirPath }, 15000);
+      const mms = (b.files || []).map(f => f.name).filter(n => /^mmproj.*\.gguf$/i.test(n));
+      if (mms.length === 1) {
+        $("inMmproj").value = (b.path || dirPath).replace(/\/$/, "") + "/" + mms[0];
+        hints.push(`[提示] 已自动关联同目录多模态投影仪: ${mms[0]}`);
+        schedulePreview();
+      } else if (mms.length > 1) {
+        hints.push(`[提示] 同目录发现 ${mms.length} 个 mmproj 文件，请手动选择(浏览...)`);
+      }
+    } catch (e) { /* 目录读不到: 不提示, 不打断输入 */ }
+  }
+  for (const h of hints) logLine(h);
+}
+
+/* 📦 备份 / 📥 恢复插件环境(CS DshBackupService 同语义; 服务端 dshbackup.py 执行) */
+function _tsName() {
+  const t = new Date(), pad = n => String(n).padStart(2, "0");
+  return "" + t.getFullYear() + pad(t.getMonth() + 1) + pad(t.getDate()) + "-" + pad(t.getHours()) + pad(t.getMinutes()) + pad(t.getSeconds());
+}
+async function backupDshEnv() {
+  const profName = "web";
+  const box = document.createElement("div");
+  box.innerHTML = `<div class="tiny">备份文件(zip)保存路径(目录须已存在;只读磁盘, DSH 运行中也可备份):</div>
+    <input type="text" id="bkOut" class="mono" style="width:100%" value="${mEsc((CFG_DIR || "") + "/DSH-plugin-backup-" + profName + "-" + _tsName() + ".zip")}">
+    <div class="tiny" style="margin-top:6px">内容: profile 配置层(package.json / cordis.patch.yml / 市场状态 / 豁免表 / 锁定表 / 本地 tgz) + node_modules 整树(排除 pnpm 机器元数据), 带逐文件 sha256 清单, 可带到其它电脑(含 Linux)离线恢复。</div>`;
+  const v = await showModal({ title: "📦 备份 DSH 插件环境", body: "", extra: box,
+    buttons: [{ label: "取消", value: null }, { label: "开始备份", cls: "primary", value: "__ok__" }] });
+  if (v !== "__ok__") return;
+  const out = box.querySelector("#bkOut").value.trim();
+  if (!out) { showNotice("请填写备份文件路径", "warn"); return; }
+  const j = await api("dsh/backup", { profile: profName, out });
+  if (j.error) { showNotice(j.error, "error"); return; }
+  const rr = await pollJobInto(j.job, $("nodeLog"), new Set());
+  if (rr.status === "done" && rr.result?.ok) showNotice(rr.result.msg, "success");
+  else showNotice("备份失败: " + (rr.result?.msg || rr.result?.error || ""), "error");
+}
+async function restoreDshEnv() {
+  const box = document.createElement("div");
+  box.innerHTML = `<div class="tiny">备份包(zip)路径:</div>
+    <div style="display:flex;gap:6px"><input type="text" id="rsZip" class="mono fill"><button id="rsBrowse">浏览…</button></div>
+    <div class="tiny" id="rsInfo" style="margin-top:6px">叠加恢复: 同名覆盖、本机独有保留, 覆盖前自动留底, 完成后自动兼容校验。<b>需先停止 DSH。</b></div>`;
+  const zipIn = box.querySelector("#rsZip");
+  box.querySelector("#rsBrowse").onclick = async () => { const v2 = await browsePicker("file"); if (v2) zipIn.value = v2; };
+  zipIn.addEventListener("change", async () => {
+    try {
+      const r = await api("dsh/backup", { profile: "web", inspect: zipIn.value.trim() });
+      const i = r.info || {};
+      if (r.error || !i.ok) { box.querySelector("#rsInfo").textContent = "读取备份包失败: " + (r.error || i.error || ""); return; }
+      box.querySelector("#rsInfo").textContent = `备份时间 ${i.created || "?"} · 来源 ${i.source_platform || "?"} · profile ${i.profile || "?"} · DSH ${i.dsh_head || "?"} · 文件 ${i.file_count} 个(${(i.total_bytes / 1048576).toFixed(1)} MB)`;
+    } catch (e) { /* 留给提交时再校验 */ }
+  });
+  const v = await showModal({ title: "📥 恢复 DSH 插件环境", body: "", extra: box,
+    buttons: [{ label: "取消", value: null }, { label: "恢复", cls: "primary", value: "__ok__" }] });
+  if (v !== "__ok__") return;
+  const zip = zipIn.value.trim();
+  if (!zip) { showNotice("请选择备份包", "warn"); return; }
+  const v2 = await showModal({ title: "确认恢复",
+    body: mEsc(`恢复备份到 DSH「web」profile：同名覆盖、本机独有保留，覆盖前自动留底，完成后自动兼容校验。\n\n继续？（${zip.split("/").pop()}）`),
+    buttons: [{ label: "取消", value: null }, { label: "恢复", cls: "primary", value: "yes" }] });
+  if (v2 !== "yes") return;
+  const j = await api("dsh/restore", { profile: "web", zip });
+  if (j.error) { showNotice(j.error, "error"); return; }
+  const rr = await pollJobInto(j.job, $("nodeLog"), new Set());
+  if (rr.status === "done" && rr.result?.ok) showNotice(rr.result.msg, rr.result.completed ? "success" : "warn");
+  else showNotice("恢复失败: " + (rr.result?.msg || rr.result?.error || ""), "error");
 }
 
 async function checkUpdateDsh() {
@@ -1626,6 +1978,7 @@ async function checkUpdateDsh() {
 }
 
 /* ============================== 插件管理 ================================ */
+let PM_BUSY = false;
 async function pluginManager() {
   const prof = collectProfile();
   const r = await api("dsh/plugins/audit", { profile: prof });
@@ -1661,15 +2014,26 @@ async function pluginManager() {
       <td class="pmOps"></td>
     </tr>`);
   }
-  box.innerHTML = `<div class="tiny" style="margin-bottom:6px;display:flex;flex-wrap:wrap;gap:4px">
-      <span class="mbadge">插件 ${items.length} 个</span>${runningHint}</div>
-    <div style="max-height:360px;overflow:auto;border:1px solid var(--border);border-radius:6px">
+  const nErr = items.filter(p => (p.errors || []).length).length;
+  const nPinned = items.filter(p => p.locked).length;
+  const headEl = document.createElement("div");
+  headEl.className = "tiny"; headEl.style.cssText = "margin-bottom:6px;display:flex;flex-wrap:wrap;gap:4px";
+  headEl.innerHTML = `<span class="mbadge">DSH ${mEsc(r.version || "?")}</span><span class="mbadge">插件 ${items.length} 个</span>` +
+    `<span class="mbadge">错误 ${nErr}</span><span class="mbadge">锁定停用 ${nPinned} 个</span>${runningHint}` +
+    '<span class="mbadge" id="pmBusy" style="display:none"></span>';
+  box.innerHTML = `<div style="max-height:360px;overflow:auto;border:1px solid var(--border);border-radius:6px">
     <table class="pmTable"><thead><tr>
       <th>插件</th><th>版本</th><th>状态</th><th>说明</th><th>操作</th>
     </tr></thead><tbody>${rows.join("")}</tbody></table></div>`;
+  box.insertBefore(headEl, box.firstChild);
   const list = box.querySelector("tbody");
   const trs = list.querySelectorAll("tr");
   items.forEach((p, i) => {
+    trs[i].ondblclick = async () => {
+      if (!p.dir) return;
+      try { const rr = await api("dsh/plugins/open_dir", { dir: p.dir }); if (rr.error) showNotice(rr.error, "error"); }
+      catch (e) { showNotice(e.message, "error"); }
+    };
     const ops = trs[i].querySelector(".pmOps");
     const mk = (label, fn, cls, cond = true) => {
       if (!cond) return;
@@ -1677,7 +2041,13 @@ async function pluginManager() {
       b.textContent = label; b.style.padding = "2px 8px"; b.style.fontSize = "11px";
       if (cls) b.className = "pmbtn " + cls;
       b.onclick = async () => {
+        if (PM_BUSY) { showNotice("上一个操作还在进行，请等它完成后再点", "warn"); return; }
+        PM_BUSY = true;
+        const busy = box.querySelector("#pmBusy");
+        if (busy) { busy.style.display = ""; busy.textContent = "正在" + label + " …（其它操作已暂时禁用）"; }
+        box.querySelectorAll("button").forEach(x => { x.disabled = true; });
         try { await fn(); } catch (e) { showNotice(e.message, true); }
+        PM_BUSY = false;
         pluginManager();
       };
       ops.appendChild(b);
@@ -1720,7 +2090,17 @@ async function pluginManager() {
       showNotice(rr.msg || "已豁免");
     }, null, p.compatible === false && !p.exempted);
     mk("卸载", async () => {
-      if (!confirm(`卸载 ${p.name}?(需要 DSH 已停止)`)) return;
+      if (r.dsh_running) {
+        await showModal({ title: "需要先停止 DSH", body: mEsc("该操作需要先停止 DSH（会运行 pnpm 修改插件目录）。"),
+          buttons: [{ label: "确定", cls: "primary", value: 1 }] });
+        return;
+      }
+      const v3 = await showModal({
+        title: "卸载插件",
+        body: mEsc(`卸载 "${p.name}"?\n\n将从 dsh.profile.bundles 移除并执行 pnpm remove ${p.name}。\n若其他插件依赖它（peer），那些插件会转为"缺依赖"状态。`),
+        buttons: [{ label: "取消", value: null }, { label: "卸载", cls: "danger", value: "yes" }]
+      });
+      if (v3 !== "yes") return;
       const rr = await api("dsh/plugins/uninstall", { profile: prof, name: p.name }, 620000);   // pnpm remove 上限 600s
       showNotice(rr.ok ? rr.msg : rr.error, !rr.ok);
     });
@@ -1760,6 +2140,7 @@ function wire() {
       $("sec" + sec.charAt(0).toUpperCase() + sec.slice(1)).style.display = b.dataset.sec === sec ? "" : "none";
     }
     if (b.dataset.sec === "cmd") refreshPreview();
+    if (b.dataset.sec === "path") syncLanPanel();
   }));
   // 主标签(监测/日志)
   document.querySelectorAll(".mtab").forEach(b => b.addEventListener("click", () => {
@@ -1775,6 +2156,8 @@ function wire() {
   for (const id of ["inModel", "inMtp", "inMmproj", "inMmprojUrl", "inLlamaDir", "inDshDir"]) {
     $(id).addEventListener("input", schedulePreview);
   }
+  let _afTimer = null;
+  $("inModel").addEventListener("input", () => { clearTimeout(_afTimer); _afTimer = setTimeout(autoFillModel, 250); });
   for (const id of ["chkNoMmprojOffload", "comboDshMode", "chkDshAdmin", "chkBreaker", "comboBreakerType", "txtBreakerVal"]) {
     $(id).addEventListener("change", schedulePreview);
   }
@@ -1881,7 +2264,12 @@ function wire() {
   };
   // 服务按钮
   $("btnLlamaStart").onclick = startLlama;
-  $("btnLlamaStop").onclick = () => api("llama/stop", {}, 30000);   // 停止链最坏 ≈13s(端口探针 10s + 杀树 3s)
+  $("btnLanShare").onclick = () => lanShareToggle().catch(e => showNotice(e.message, "error"));
+  $("inLanApiKey").addEventListener("input", lanKeyChanged);
+  $("btnLlamaStop").onclick = () => stopLlama().catch(e => showNotice(e.message, "error"));
+  $("btnLlamaRestart").onclick = () => restartLlama();
+  $("btnDshRestart").onclick = () => restartDsh();
+  $("btnSnapshot").onclick = () => snapshotMonitor().catch(e => showNotice("保存监测快照失败: " + (e.message || e), "error"));
   $("btnDshStart").onclick = startDsh;
   $("btnDshStop").onclick = () => api("dsh/stop", {}, 30000);   // 停止链最坏 ≈19s(杀树 + sudo kill 15s)
   $("btnOpenDsh").onclick = async () => {
@@ -2080,7 +2468,10 @@ async function showCompatModal() {
   });
   $("btnRemoveVariant").onclick = async () => {
     const name = $("comboVariant").value;
-    if (!confirm(`从列表移除变体 "${name}"?(不删磁盘文件)`)) return;
+    const v = await showModal({ title: "移除变体",
+      body: mEsc(`从列表移除变体「${name}」？\n（不删除磁盘上的程序文件）`),
+      buttons: [{ label: "取消", value: null }, { label: "移除", cls: "danger", value: "yes" }] });
+    if (v !== "yes") return;
     const r = await api("toolchains/variants/remove", { name });
     if (r.error) showNotice(r.error, true);
     else { await refreshVariants(); await loadAll(); }
@@ -2092,16 +2483,23 @@ async function showCompatModal() {
   };
   $("btnRefreshNodeEnv").onclick = pollNodeEnv;
   $("btnCopyNodeDiag").onclick = async () => {
-    const st = await api("node/status", {}, 45000);
-    const txt = JSON.stringify(st, null, 2);
-    try { await navigator.clipboard.writeText(txt); showNotice("诊断已复制"); }
-    catch (e) { $("nodeLog").value += txt + "\n"; }
+    // CS CopyDiagInfo 同语义: 服务端组好诊断文本(版本/BootId/系统/日志目录 + run/error/crash 各末 40 行, 已脱敏)
+    let txt;
+    try { const r = await api("diag", {}, 15000); txt = r && r.text ? r.text : JSON.stringify(r, null, 2); }
+    catch (e) { txt = "诊断文本取失败: " + (e.message || e); }
+    try { await navigator.clipboard.writeText(txt); showNotice(`📋 诊断信息已复制到剪贴板（${txt.length} 字符），可直接粘贴给维护者。`, "success"); }
+    catch (e) { $("nodeLog").value += txt + "\n"; showNotice("复制到剪贴板失败，诊断文本已写入下方日志框", "warn"); }
   };
+  // 备份/恢复插件环境(CS BackupDshPlugins_Click / RestoreDshPlugins_Click 同语义)
+  $("btnDshBackupCfg").onclick = () => backupDshEnv().catch(e => showNotice(e.message, "error"));
+  $("btnDshRestoreCfg").onclick = () => restoreDshEnv().catch(e => showNotice(e.message, "error"));
   // 后端选择 → 提示即时更新(生效 = 手动选择或自动检测)
   $("comboBackend").addEventListener("change", () => {
     const auto = ($("backendHint").dataset.auto || "vulkan");
     const v = $("comboBackend").value;
     $("backendHint").textContent = v ? ("生效: " + v + "(手动)") : ("生效: " + auto + "(自动检测)");
+    logLine("[后端] llama.cpp 预编译后端已设为 " + (v || "(自动)"));
+    saveProfileToCfg(false);
   });
   // 参数过滤
   $("inputParamFilter").addEventListener("input", applyParamFilter);

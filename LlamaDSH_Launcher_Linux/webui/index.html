@@ -95,6 +95,13 @@
             <button id="btnSearchDsh">🔍 自动检索</button>
             <button id="btnUpdDsh" title="git pull --ff-only">🔄 检查更新</button>
           </div>
+          <div class="grpTitle lanHead">🌐 局域网共享 (Llama API)
+            <button id="btnLanShare" class="lanBtn" title="监听 0.0.0.0 供局域网访问(重启 Llama 生效);务必同时设 API 密钥。">🌐 共享到局域网</button>
+          </div>
+          <div class="frow"><span class="flbl">API 密钥: <span class="tiny">（留空 = 无认证）</span></span>
+            <input type="text" id="inLanApiKey" class="fill mono wrap" title="局域网共享时必设,否则同网段可无认证调用。">
+          </div>
+          <div class="lanHint" id="lblLanHint"></div>
           <div class="grpTitle">⚙️ DSH 选项</div>
           <div class="frow"><span class="flbl"></span>
             <select id="comboDshMode" style="min-width:280px">
@@ -108,6 +115,8 @@
             <button id="btnCompat">🔧 兼容性检查/修复</button>
             <button id="btnPlugins">🧩 插件智能检测</button>
             <button id="btnPluginMgr">🗂 插件管理</button>
+            <button id="btnDshBackupCfg" title="插件环境整体打包为 zip(含插件文件本体),可在其它电脑离线恢复。">📦 备份插件环境</button>
+            <button id="btnDshRestoreCfg" title="从 zip 恢复(叠加:同名覆盖、独有保留);需先停止 DSH。">📥 恢复插件环境</button>
           </div>
           <div class="grpTitle">🔧 Node 环境</div>
           <div class="nodecard">
@@ -159,9 +168,10 @@
       <legend>▶ 运行控制 <span id="lblLightweight" class="mbadge" style="display:none;margin-left:6px">🌙 轻量化(后台低频保活)</span></legend>
       <div class="rungrid">
         <div class="svc">
-          <div class="btnrow">
+          <div class="btnrow runbtns">
             <button id="btnLlamaStart" class="primary sz122">▶ 启动 Llama</button>
             <button id="btnLlamaStop" class="danger sz122" disabled>⏹ 停止 Llama</button>
+            <button id="btnLlamaRestart" class="sz122" disabled title="停止后立即按当前参数重启。">⟳ 重启 Llama</button>
           </div>
           <div class="statusrow"><span id="lblLlamaStatus" class="status st-stop">● 已停止</span></div>
           <div class="breakerRow">
@@ -176,9 +186,10 @@
         </div>
         <div class="vdivider"></div>
         <div class="svc">
-          <div class="btnrow">
+          <div class="btnrow runbtns">
             <button id="btnDshStart" class="primary sz122">▶ 启动 DSH</button>
             <button id="btnDshStop" class="danger sz122" disabled>⏹ 停止 DSH</button>
+            <button id="btnDshRestart" class="sz122" disabled title="全部停止后按当前界面方式重新拉起。">⟳ 重启 DSH</button>
           </div>
           <div class="statusrow"><span id="lblDshStatus" class="status st-stop">● 已停止</span></div>
           <div class="btnrow">
@@ -198,6 +209,7 @@
       <div id="tabMon" class="mtabbody">
         <div class="monScroll" id="monitorRoot">
           <div class="mcard stripCard">
+            <div class="stripHead"><button id="btnSnapshot" class="pmbtn" title="保存监测页截图为 PNG">📷</button></div>
             <div class="strip">
               <div class="scell"><div class="sdot" style="background:var(--orange)"></div><div class="slbl">显卡利用率</div><div class="sval" id="stripGpu">—</div></div>
               <div class="scell"><div class="sdot" style="background:var(--accent)"></div><div class="slbl">显存占用</div><div class="sval" id="stripMem">—</div></div>
@@ -257,6 +269,7 @@
                 <div class="stat"><div class="slbl2" id="stat2Lbl">—</div><div class="statval c-cyan" id="stat2Val">—</div></div>
                 <div class="stat"><div class="slbl2" id="stat3Lbl">—</div><div class="statval c-light" id="stat3Val">—</div></div>
               </div>
+              <div class="monBarCaption" id="monBarCaption"></div>
               <div class="mbar big"><div class="mbarfill" id="monBar"></div></div>
               <div class="phaseFoot"><span id="monPhaseLabel">—</span><span id="monPhaseDetail"></span></div>
             </div>

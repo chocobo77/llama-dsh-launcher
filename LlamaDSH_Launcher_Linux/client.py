@@ -111,6 +111,79 @@ def set_lightweight(base, on):
         return False
 
 
+def _pictures_dir():
+    """「图片」目录(XDG user-dirs, 中文桌面是 ~/图片); 取不到回退家目录。"""
+    home = os.path.expanduser("~")
+    cfg = os.path.join(home, ".config", "user-dirs.dirs")
+    try:
+        with open(cfg, encoding="utf-8") as f:
+            for ln in f:
+                if ln.startswith("XDG_PICTURES_DIR="):
+                    p = ln.split("=", 1)[1].strip().strip('"').replace("$HOME", home)
+                    if os.path.isdir(p):
+                        return p
+    except OSError:
+        pass
+    return home
+
+
+def _save_snapshot(web, rect, marker_dir):
+    """WebKit 原生快照(整页) → 按监测区矩形(CSS px × 缩放)裁剪 → PNG(CS RenderTargetBitmap 同语义)。
+    结果写回 snapshot-result 标记供页面轮询。"""
+    from gi.repository import WebKit2
+    import cairo
+    # 能力探测: 把 cairo.Surface(WebKit 快照)传回 Python 需要 python3-gi-cairo(gi._gi_cairo)。
+    # 缺它时 get_snapshot_finish 必抛 "Couldn't find foreign struct converter" —— 立即回执
+    # 让页面改走矢量快照, 而不是等页面 6s 超时。
+    try:
+        import gi._gi_cairo  # noqa: F401
+    except ImportError:
+        res_obj = {"ok": False, "fallback": "svg",
+                   "error": "本机缺 python3-gi-cairo, 窗口模式也无法导出 PNG(可安装: sudo apt install python3-gi-cairo)"}
+        print("[client] 监测快照不可用: 缺 python3-gi-cairo, 已通知页面改存矢量快照")
+        try:
+            with open(os.path.join(marker_dir, "snapshot-result"), "w", encoding="utf-8") as f:
+                json.dump(res_obj, f)
+        except OSError:
+            pass
+        return
+
+    def done(_src, res, _ud):
+        try:
+            # WebKitGTK ≥2.50 是实例方法 web.get_snapshot_finish(res); 旧版是模块级函数
+            fin = getattr(web, "get_snapshot_finish", None) or getattr(WebKit2, "web_view_get_snapshot_finish", None)
+            surf = fin(res)
+            try:
+                scale = web.get_scale_factor() or 1
+            except Exception:
+                scale = 1
+            W, H = surf.get_width(), surf.get_height()
+            x0 = max(0, min(W - 1, int(rect.get("x", 0) * scale)))
+            y0 = max(0, min(H - 1, int(rect.get("y", 0) * scale)))
+            w = max(1, min(W - x0, int(round(rect.get("w", 0) * scale))))
+            h = max(1, min(H - y0, int(round(rect.get("h", 0) * scale))))
+            out = cairo.ImageSurface(cairo.Format.ARGB32, w, h)
+            ctx = cairo.Context(out)
+            ctx.set_source_surface(surf, -x0, -y0)
+            ctx.paint()
+            path = os.path.join(_pictures_dir(), "monitor-%s.png" % rect.get("ts", "now"))
+            out.write_to_png(path)
+            res_obj = {"ok": True, "path": path}
+            print("[client] 已保存监测快照: %s (%dx%d)" % (path, w, h))
+        except Exception as ex:
+            res_obj = {"ok": False, "fallback": "svg", "error": "%s: %s" % (type(ex).__name__, ex)}
+            print("[client] 监测快照失败(改存矢量快照): %s" % ex)
+        try:
+            with open(os.path.join(marker_dir, "snapshot-result"), "w", encoding="utf-8") as f:
+                json.dump(res_obj, f)
+        except OSError:
+            pass
+        return False
+
+    web.get_snapshot(WebKit2.SnapshotRegion.FULL_DOCUMENT, WebKit2.SnapshotOptions.NONE,
+                     None, done, None)
+
+
 def open_dir_gtk(path):
     subprocess.Popen(["xdg-open", path], stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL)
@@ -211,6 +284,22 @@ def run_gtk(base_url):
                                                 state.__setitem__("quit", True),
                                                 Gtk.main_quit()) and False or False)
         win.connect("delete-event", on_delete)
+
+        # 监测页截图请求(每 1s 轮询标记; 页面经 /api/snapshot 写入, 与 main.py _marker_dir 同目录)
+        def poll_snapshot():
+            import tempfile
+            d = os.path.join(tempfile.gettempdir(), "llamadsh-%d" % os.getuid())
+            p = os.path.join(d, "snapshot")
+            if os.path.isfile(p):
+                try:
+                    with open(p, encoding="utf-8") as f:
+                        rect = json.load(f)
+                    os.remove(p)
+                    _save_snapshot(web, rect, d)
+                except Exception as ex:
+                    print("[client] 读截图请求失败: %s" % ex)
+            return True
+        GLib.timeout_add_seconds(1, poll_snapshot)
         state["win"] = win
         web.load_uri(base_url)
         return win

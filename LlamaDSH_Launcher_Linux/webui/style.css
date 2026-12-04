@@ -87,6 +87,20 @@ input.wrap, .wrap { text-wrap: wrap; }
 #nodeLog { width: 100%; min-height: 60px; max-height: 130px; resize: vertical;
   font-size: 12px; margin-top: 6px; color: var(--text); }
 
+/* 局域网共享卡(CS LanShare: 蓝 #3574ef 共享 / 红 #da3633 停止共享) */
+.lanHead { display: flex; align-items: center; justify-content: space-between; }
+.lanBtn { background: #3574ef; border-color: rgba(240,246,252,.1); color: #fff; height: 30px;
+  min-width: 92px; padding: 0 10px; margin: 0 6px 0 0; }
+.lanBtn.on { background: #da3633; }
+.lanHint { font-size: 13.5px; color: var(--muted); margin: 0 0 6px 116px; overflow-wrap: anywhere; }
+.lanHint.warn { color: var(--orange); }
+.lanHint.ok { color: var(--glin); }
+/* 监测摘要条右上角截图键 */
+.stripHead { display: flex; justify-content: flex-end; margin: -4px 0 2px; }
+/* 推理状态条语义标签(条只摆真实量, 标签声明当前语义) */
+.monBarCaption { text-align: right; font-size: 12px; color: var(--weak); margin: 6px 0 2px;
+  min-height: 15px; }
+
 /* 下载面板(CS DlPanel 同规格): 进度条 #3574ef / 速度蓝 #6cb2ff / 源标签 / 取消 */
 .dlPanel { background: var(--box); border: 1px solid var(--border); border-radius: 6px;
   padding: 8px 10px; margin-top: 4px; }
@@ -189,6 +203,9 @@ fieldset.runctl legend { color: var(--bright); font-weight: 700; padding: 0 8px;
 .breakerRow { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .breakerLbl { margin-left: auto; font-weight: 700; color: var(--orange); }
 .tiny { font-size: 12px; color: var(--muted); }
+/* 启动/停止/重启三键单行自适应(右列只有半幅, 三个 122px 定宽会换行) */
+.runbtns { flex-wrap: nowrap; }
+.runbtns button { flex: 1 1 0; width: auto; min-width: 0; padding: 0 6px; white-space: nowrap; }
 
 /* ---------- 主标签(监测/日志) ---------- */
 .mainTabs { flex: 1; min-height: 0; display: flex; flex-direction: column; }

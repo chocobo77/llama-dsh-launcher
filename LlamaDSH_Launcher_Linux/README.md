@@ -210,6 +210,30 @@ curl -s -H "X-Auth: $TOK" http://127.0.0.1:8788/api/job?id=1   # 任务模型轮
 - 参数 UI 为状态表驱动(等价 CS _pbw/_pw):导航式渲染下未挂载子组的取值照常参与
   拼装/保存/依赖评估。
 
+## 2026-12-05 与 Windows 侧功能对齐(逐项对账 MainWindow.xaml / 38 条路由 / CLI)
+
+以 Windows 主窗口 XAML 的每个控件、Agent API 每条路由、CLI 每个子命令为权威清单逐条对账后补齐:
+
+| 功能 | 入口 | 说明 |
+|---|---|---|
+| 🌐 局域网共享 (Llama API) | 运行环境页卡片 | 一键 `--host 0.0.0.0` / 恢复 `127.0.0.1`; API 密钥框与 `--api-key` 参数双向镜像(空=不发射); 提示行给本机 IP, 未设密钥橙色警告 |
+| ⟳ 重启 Llama / ⟳ 重启 DSH | 运行控制 | 停止确认 → 等彻底退出(25s / 40s, 超时后重探真实状态) → 按当前参数重拉 |
+| ⏹ 停止 Llama 二次确认 | 运行控制 | 「正在生成的内容会中断」 |
+| 📷 监测页截图 | 监测摘要条 | 窗口壳 WebKit 原生快照裁剪成 PNG 存「图片」目录; 缺 `python3-gi-cairo` 或纯浏览器模式回退矢量 SVG |
+| 推理状态条真语义 | 监测页 | 条只摆真实量并带语义标签(Prompt 预填充进度 / 生成配额进度 / 上下文占用), 删除写死的假进度 |
+| 📦 备份 / 📥 恢复插件环境 | 维护工具 | `dshbackup.py`(移植 DshBackupService): zip + 逐文件 sha256 清单, 离线叠加恢复, 跨机(含 Windows 做的包) |
+| llamadsh-cli | 命令行 | `cli.py`: 与 Windows 同名同命令(status/monitor/logs/llama/dsh/light/profiles/breaker/raw/api/quit/save/ping/token/url), 退出码 0/1/2/3 |
+| API 路由 | `/api/*` | 补 `breaker`(GET 查/POST 设)、`profiles`、`profiles/use`、`dsh/status`、`llama/raw`、`dsh/backup`、`dsh/restore`、`window`、`diag`、`snapshot` |
+| 模型自动填充 | 主模型输入 | alias 自动填(不覆盖手改)、分片/safetensors 提示、同目录唯一 mmproj 自动关联 |
+| Node 环境三态文案 | Node 卡 | ✅/⚠️/❌ 与「⬆ 可更新」 |
+| 复制诊断 | Node 卡 | 环境信息 + run/error/crash 各末 40 行(脱敏), 同 Windows BuildDiagnostics |
+| 扫描本机弹窗 | 变体 | 未登记默认勾选、已登记置灰、名称去重「 (2)」、只加列表不切换当前 |
+| 插件管理 | 维护工具 | 头部计数(错误/锁定停用)、忙碌态、双击行打开目录、卸载/运行中守卫文案同 Windows |
+
+**仍为 Windows 独有(平台特性, 不适用 Linux)**: 桌面壳(Tauri)启动方式与「管理员身份」UAC 提权链、InstallScope/UAC 事实、WMI 分离启动、NVML 进程内直采、`GGML_CUDA_GRAPH_OPT` 注入、Inno 安装/单实例互斥提示框、ShellProvisioner、arcint 引擎分支。
+**有意不对齐**: 托盘/关窗行为保持 Linux 侧原设计(关窗恒收进托盘、退出走托盘菜单), 不引入 Windows 的「关闭最小化到托盘」开关与关窗即退出路径。
+**已知差异**: `dsh/backup` 恢复互斥锁最多等 5 秒(Windows 排队最长 20 分钟); `window show` 无控制通道, 如实拒绝。
+
 ## 与 Windows 版的有意差异
 
 | Windows | Linux |
@@ -224,7 +248,7 @@ curl -s -H "X-Auth: $TOK" http://127.0.0.1:8788/api/job?id=1   # 任务模型轮
 | WMI 分离启动 | setsid 会话分离 + 日志尾随 |
 | 身份判定读命令行(WMI 读不到提权进程的命令行) | 身份判定读 `/proc/<pid>/cmdline`(只对同 uid 可读) |
 | 提权 runas 读游戏内存 | sudo -n 选项(默认关) |
-| 内置 `cli` 子命令(`llamadsh-cli.exe`) | 无内置 cli:端点名/字段与 Windows 一致,用 curl/脚本直连,`ping` 的 `cli` 字段留空 |
+| 内置 `cli` 子命令(`llamadsh-cli.exe`) | 同名同命令:`llamadsh-cli <命令>` / `python3 cli.py <命令>` / `python3 main.py cli <命令>`(`cli.py`,stdout 一行 JSON,退出码 0/1/2/3 同义);`window` 恒返回业务失败 |
 | Agent 接口可禁用(`LLAMADSH_AGENT_DISABLE=1`) | 不可禁用:这个 HTTP 服务就是主窗口本身(`agent.json` 里 `enabled` 恒为 true) |
 
 DSH 兼容服务中的入口注入改写(词法机)、死依赖全量扫描为精简实现;semver peer

@@ -13,11 +13,13 @@ ok=1
 python3 -c "import yaml" 2>/dev/null || { echo "✗ 缺 python3-pyyaml: sudo apt install python3-pip && python3 -m pip install pyyaml(或 sudo apt install python3-yaml)"; ok=0; }
 python3 -c "import gi; gi.require_version('Gtk','3.0')" 2>/dev/null || echo "⚠ 无 GTK3(python3-gi): 客户端窗口不可用, 将降级为浏览器模式(sudo apt install python3-gi gir1.2-webkit2-4.1 可启用客户端)"
 python3 -c "import dbus" 2>/dev/null || echo "⚠ 无 python3-dbus: 托盘不可用(sudo apt install python3-dbus 可启用)"
+python3 -c "import gi._gi_cairo" 2>/dev/null || echo "⚠ 无 python3-gi-cairo: 监测页 📷 截图只能存矢量 SVG(sudo apt install python3-gi-cairo 可存 PNG)"
 [ "$ok" = "1" ] || exit 1
 
 # 文件落位(拷贝失败必须中止: set -e 下不得吞, 否则装出半套文件树还报成功)
 mkdir -p "$DEST"
-cp -r "$APP_DIR"/*.py "$APP_DIR"/webui "$APP_DIR"/llama_params.yml "$APP_DIR"/assets "$APP_DIR"/start.sh "$DEST"/
+cp -r "$APP_DIR"/*.py "$APP_DIR"/llamadsh-cli "$APP_DIR"/webui "$APP_DIR"/llama_params.yml "$APP_DIR"/assets "$APP_DIR"/start.sh "$DEST"/
+chmod +x "$DEST/llamadsh-cli"
 # 图标进 hicolor(应用菜单/托盘 IconName 查找)
 for s in 16 32 48 64 128 256; do
   [ -f "$APP_DIR/assets/icon$s.png" ] && mkdir -p "$ICON_DIR/${s}x${s}/apps" && \
@@ -64,8 +66,13 @@ AUTO
   echo "✓ 已注册开机自启"
 fi
 
+# 命令行客户端挂进 PATH(与 Windows 版 llamadsh-cli 同名同命令)
+mkdir -p "$HOME/.local/bin"
+ln -sf "$DEST/llamadsh-cli" "$HOME/.local/bin/llamadsh-cli"
+
 update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 gtk-update-icon-cache -f -t "$ICON_DIR" 2>/dev/null || true
 echo "✓ 安装完成: $DEST"
 echo "  应用菜单: LlamaDSH Launcher(或运行 $DEST/start.sh)"
+echo "  命令行: llamadsh-cli status(= python3 cli.py status, 退出码 0/1/2/3)"
 echo "  卸载: $DEST/uninstall.sh"

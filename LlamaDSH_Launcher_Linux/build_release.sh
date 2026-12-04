@@ -9,14 +9,14 @@ STAGE="$(mktemp -d)/llamadsh-launcher-v${VER}"
 mkdir -p "$STAGE" "$APP_DIR/dist"
 # 源码与资产(排除缓存/截图/发布产物)
 cd "$APP_DIR"
-cp *.py llama_params.yml start.sh install.sh build_release.sh "$STAGE"/
+cp *.py llamadsh-cli llama_params.yml start.sh install.sh build_release.sh "$STAGE"/
 cp -r webui assets "$STAGE"/
 rm -rf "$STAGE/webui/__pycache__"
 find "$STAGE" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 cat > "$STAGE/VERSION" <<V
 LlamaDSH Launcher (Linux) v${VER}
 适配环境: Ubuntu/GNOME(X11 或 Wayland) · Python 3.10+ · GTK3+WebKit2(python3-gi) · pyyaml
-启动: bash start.sh   安装: bash install.sh
+启动: bash start.sh   安装: bash install.sh   命令行客户端: ./llamadsh-cli help
 V
 tar -czf "$OUT" -C "$(dirname "$STAGE")" "$(basename "$STAGE")"
 echo "✓ 发布包: $OUT ($(du -h "$OUT" | cut -f1))"

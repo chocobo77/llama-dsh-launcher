@@ -18,6 +18,7 @@ import threading
 import traceback
 import subprocess
 import webbrowser
+import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
@@ -34,6 +35,15 @@ safeout.fix_streams()
 if lineage.reset_if_sudo():
     sys.exit(0)
 
+# 内置 Agent 命令行客户端(Windows: LlamaDSH_Launcher.exe cli <命令...>): `python3 main.py cli ...`
+# 分流必须放在这里 —— 血统切换**之后**(sudo 起的 cli 要以桌面用户身份去读他自己的 agent.json),
+# 而 applog/core 等 import **之前**(cli 不该为一次 status 去建日志目录、起 SCHEMA/LLAMA/DSH 对象)。
+# 这一行注释里刻意不出现字面量 "import applog": selftest §32 用 find() 在源码里找这个串做顺序断言。
+# cli.py 只在调用时才展开 `~`, 这里 import 它不违反"血统切换先于会快照 ~ 的 import"。
+if len(sys.argv) > 1 and sys.argv[1] == "cli":
+    import cli
+    sys.exit(cli.cli_main(sys.argv[2:]))
+
 import applog
 import compat
 import takeover
@@ -45,6 +55,8 @@ import schema as schema_mod
 import state
 import toolchain
 import updates
+import dshbackup
+import platform
 import cmdline
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -130,6 +142,8 @@ DSH = core.DshRunner(HUB, SCHEMA)
 CONVERTER = core.Converter(HUB)
 MON = core.Monitor(HUB, LLAMA, DSH)
 CONFIG = {}
+# 程序版本(版本单一来源是 CS 侧 installer.iss 的 MyAppVersion, 发版时同步)
+APP_VERSION = "1.4.6"
 JOBS = {}
 JOB_SEQ = 0
 JOB_LOCK = threading.Lock()
@@ -711,9 +725,262 @@ def api_status(_):
         "backend_auto": toolchain.backend_preference(),
         "backend_choice": (lambda c: c if c in toolchain.VALID_BACKENDS else "")(
             (prof.get("LlamaBackend") or "").strip().lower()),
+        # 与 Windows status 对齐: 局域网共享卡要显示本机 IP
+        "lan_ip": _lan_ipv4(),
+        "vram_breaker": _breaker_state(prof),
     }
 
 
+def _lan_ipv4():
+    """第一个非环回 IPv4(CS LanIPv4 同语义; 取不到回退 127.0.0.1)。"""
+    try:
+        import socket
+        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+        for fam, _t, _p, _c, sa in infos:
+            if not sa[0].startswith("127."):
+                return sa[0]
+    except Exception:
+        pass
+    # 主机名解析不到时的兜底: 开一个不发包的 UDP socket 让内核选默认路由出口地址
+    try:
+        import socket
+        sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sk.connect(("10.255.255.255", 1))
+            return sk.getsockname()[0]
+        finally:
+            sk.close()
+    except Exception:
+        return "127.0.0.1"
+
+
+def _breaker_state(prof):
+    """熔断当前值(Windows breaker 端点同形): type 用 pct/gb。"""
+    return {"enabled": bool(prof.get("VramBreakerEnabled")),
+            "type": "gb" if int(prof.get("VramBreakerType") or 0) == 1 else "pct",
+            "value": prof.get("VramBreakerValue", 90.0),
+            "triggered": bool(MON.breaker_triggered)}
+
+
+def api_breaker_get(_body):
+    _, prof = current_profile()
+    return _breaker_state(prof)
+
+
+def api_breaker_set(body):
+    """设置熔断(Windows breaker POST 同语义): 即时生效但不自动落盘。"""
+    _, prof = current_profile()
+    if not isinstance(body, dict) or not body:
+        return {"error": "至少给一个字段： enabled / type(pct|gb) / value"}
+    unknown = [k for k in body if k not in ("enabled", "type", "value")]
+    if unknown:
+        return {"error": "未知字段： %s(可用 enabled / type / value)" % ", ".join(unknown)}
+    if "enabled" in body and not isinstance(body["enabled"], bool):
+        return {"error": "enabled 必须是布尔", "code": 400}
+    if "type" in body:
+        t = str(body["type"]).strip().lower()
+        if t in ("percent",):
+            t = "pct"
+        if t not in ("pct", "gb"):
+            return {"error": "type 仅支持 pct|gb"}
+        prof["VramBreakerType"] = 1 if t == "gb" else 0
+    if "value" in body:
+        try:
+            v = float(body["value"])
+        except (TypeError, ValueError):
+            return {"error": "阈值需为正数"}
+        if not (v > 0) or v != v:
+            return {"error": "阈值需为正数"}
+        prof["VramBreakerValue"] = v
+    if "enabled" in body:
+        prof["VramBreakerEnabled"] = body["enabled"]
+    out = _breaker_state(prof)
+    out["note"] = "已即时生效(熔断判定用新值); 要长期保存请再调 config/save"
+    return out
+
+
+def api_profiles(_body):
+    """方案列表(Windows profiles 同形): current / names / configs。"""
+    return {"current": CONFIG.get("CurrentProfile"), "names": list((CONFIG.get("Profiles") or {}).keys()),
+            "configs": CONFIG.get("Profiles") or {}}
+
+
+def api_profiles_use(body):
+    """切换当前方案(Windows profiles/use 同语义): 只改指针并落盘, 界面下次 bootstrap 即生效。"""
+    name = (body.get("name") if isinstance(body, dict) else "") or ""
+    name = str(name).strip()
+    if not name:
+        return {"error": "缺 {\"name\":\"方案名\"}"}
+    names = list((CONFIG.get("Profiles") or {}).keys())
+    if name not in names:
+        return {"error": "方案不存在： %s; 可用： %s" % (name, ", ".join(names))}
+    CONFIG["CurrentProfile"] = name
+    persist_config()
+    HUB.log("[方案] 已切换当前方案: %s" % name)
+    return {"ok": True, "current": name, "profile_name": name}
+
+
+def api_dsh_status(_body):
+    """DSH 状态(Windows dsh/status 同形): running / status / pid / dir / url。"""
+    pid = DSH.tracker.pid if DSH.tracker is not None else (DSH.proc.pid if DSH.proc is not None else None)
+    return {"ok": True, "running": bool(DSH.running), "status": DSH.status, "pid": pid,
+            "dir": _dsh_dir_of(current_profile()[1]),
+            "url": "http://127.0.0.1:%d" % DSH_PORT, "rebuilding": DSH.rebuild_running()}
+
+
+def api_llama_raw(body):
+    """直连 llama API 透传(Windows llama/raw 同语义): path=slots|props|health, 超时 8s。"""
+    path = str((body or {}).get("path") or "slots").strip().strip("/")
+    if path not in ("slots", "props", "health"):
+        return {"error": "path 仅支持 slots|props|health"}
+    port = LLAMA.api._active_port
+    if not port:
+        return {"error": "llama API 当前不在线(无活动端口)"}
+    try:
+        import urllib.request
+        req = urllib.request.Request("http://127.0.0.1:%d/%s" % (port, path),
+                                     headers={"Authorization": "Bearer no-key"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            raw = r.read(8 * 1024 * 1024)
+            ctype = (r.headers.get("Content-Type") or "").lower()
+    except Exception as ex:
+        return {"error": "llama /%s 不可达： %s" % (path, ex)}
+    data = raw.decode("utf-8", "replace")
+    if "json" in ctype or path in ("slots", "props"):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            pass
+    return {"ok": True, "port": port, "path": path, "data": data}
+
+
+def api_dsh_backup(body):
+    """备份插件环境(Windows dsh/backup 同语义): 只读磁盘, DSH 运行中也可做; 任务化。
+    body: {profile?, out?, inspect?} —— 带 inspect=<zip> 时只读备份包摘要供确认框显示。"""
+    body = body if isinstance(body, dict) else {}
+    if body.get("inspect"):
+        try:
+            info = dshbackup.inspect_archive(str(body["inspect"]))
+        except Exception as ex:
+            return {"error": str(ex)}
+        if not info.get("ok"):
+            return {"error": info.get("error") or "备份包无法识别"}
+        return {"ok": True, "info": info}
+    profile = str(body.get("profile") or compat.DEFAULT_PROFILE or "web")
+    out = str(body.get("out") or "").strip()
+    if not out:
+        docs = os.path.join(os.path.expanduser("~"), "Documents")
+        base = docs if os.path.isdir(docs) else os.path.expanduser("~")
+        out = os.path.join(base, "DSH-plugin-backup-%s-%s.zip" % (profile, time.strftime("%Y%m%d-%H%M%S")))
+    dsh_dir = _dsh_dir_of(current_profile()[1])
+    def job(jl):
+        ok, msg = dshbackup.backup_environment(profile, out, jl, dsh_dir=dsh_dir)
+        return {"ok": ok, "msg": msg, "path": out if ok else ""}
+    return {"job": run_job("dsh-backup", job)}
+
+
+def api_dsh_restore(body):
+    """恢复插件环境(Windows dsh/restore 同语义): 需先停止 DSH; 任务化; 先整包校验再落盘。"""
+    body = body if isinstance(body, dict) else {}
+    zip_path = str(body.get("zip") or "").strip()
+    if not zip_path:
+        return {"error": "缺 {\"zip\":\"备份包路径\"}"}
+    if DSH.running or DSH.status.startswith("running"):
+        return {"error": "DSH 运行中，请先停止再恢复。", "code": "dsh_running"}
+    profile = str(body.get("profile") or compat.DEFAULT_PROFILE or "web")
+    dsh_dir = _dsh_dir_of(current_profile()[1])
+    def job(jl):
+        ok, msg = dshbackup.restore_environment(profile, zip_path, jl, dsh_dir=dsh_dir)
+        return {"ok": ok, "msg": msg, "completed": bool(ok)}
+    return {"job": run_job("dsh-restore", job)}
+
+
+def api_window(body):
+    """窗口可见性(Windows window 同语义): hide/minimize 落成轻量化(托盘常驻由 tray.py 自管);
+    show 无控制通道, 如实拒绝。"""
+    action = str((body or {}).get("action") or "").strip().lower()
+    if action not in ("show", "hide", "minimize"):
+        return {"error": "action 仅支持 show|hide|minimize"}
+    if action == "show":
+        # 托盘由 tray.py 独立管理(用户的常驻设计), 服务端没有唤起窗口的通道: 如实拒绝
+        return {"ok": False, "error": "无托盘控制通道， 不能从服务端唤起窗口；请点托盘图标「显示主窗口」"}
+    was = MON.lightweight
+    r = api_lightweight({"on": True})
+    if r.get("ok") is False:
+        return r
+    return {"ok": True, "window_visible": False, "minimized": True, "tray_mode": True, "was_tray_mode": was}
+
+
+def api_snapshot(body):
+    """监测页截图(CS Snapshot_Click 同语义): 页面把监测区矩形发来, 服务写标记,
+    窗口壳(client.py, WebKit)轮询到即用原生快照裁剪成 PNG 存「图片」目录。"""
+    body = body if isinstance(body, dict) else {}
+    if body.get("poll"):        # 前端 api() 一律 POST: 轮询也走这里
+        return api_snapshot_poll(body)
+    try:
+        rect = {k: float(body.get(k) or 0) for k in ("x", "y", "w", "h")}
+    except (TypeError, ValueError):
+        return {"error": "矩形参数非法"}
+    if rect["w"] <= 0 or rect["h"] <= 0:
+        return {"error": "监测区尺寸为 0(请先切到监测页)"}
+    rect["ts"] = time.strftime("%Y%m%d-%H%M%S")
+    try:
+        with open(os.path.join(_marker_dir(), "snapshot"), "w", encoding="utf-8") as f:
+            json.dump(rect, f)
+    except OSError as ex:
+        return {"error": "写截图请求标记失败: %s" % ex}
+    return {"ok": True, "queued": True}
+
+
+def api_snapshot_poll(_body):
+    """截图结果轮询: 窗口壳写回结果标记, 读到即清。done=False 表示仍在等(或无窗口壳)。"""
+    p = os.path.join(_marker_dir(), "snapshot-result")
+    if not os.path.isfile(p):
+        return {"ok": True, "done": False}
+    try:
+        with open(p, encoding="utf-8") as f:
+            res = json.load(f)
+        os.remove(p)
+    except Exception as ex:
+        return {"ok": True, "done": False}
+    # ok 用窗口壳的结果(失败时 ok=False + error), 服务层只负责"已完成"
+    res["done"] = True
+    return res
+
+
+def _marker_dir():
+    d = os.path.join(tempfile.gettempdir(), "llamadsh-%d" % os.getuid())
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return d
+
+
+def api_diag(_body):
+    """诊断文本(Windows AppLog.BuildDiagnostics 同语义): 版本/BootId/系统/日志目录 +
+    run/error/crash 各末 40 行(全部脱敏)。供「📋 复制诊断」。"""
+    lines = ["=== LlamaDSH Launcher 诊断信息 ===",
+             "时间: " + time.strftime("%Y-%m-%d %H:%M:%S"),
+             "程序版本: %s  本次启动: %s" % (APP_VERSION, HUB.boot),
+             "系统: %s" % platform.platform(),
+             "运行时: Python %s" % platform.python_version(),
+             "日志目录: %s" % applog.LOG_DIR]
+    for name in ("run.log", "error.log", "crash.log"):
+        p = os.path.join(applog.LOG_DIR, name)
+        lines.append("")
+        if not os.path.isfile(p):
+            lines.append("--- %s: (无此文件, 整节省略) ---" % name)
+            continue
+        lines.append("--- %s 末 40 行 ---" % name)
+        try:
+            with open(p, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 128 * 1024))
+                tail = f.read().decode("utf-8", "replace").splitlines()[-40:]
+        except OSError as ex:
+            tail = ["(读取失败: %s)" % ex]
+        for ln in tail:
+            lines.append(applog.redact(ln))
+    return {"ok": True, "text": "\n".join(lines)}
 
 
 def api_logs(body):
@@ -1175,11 +1442,14 @@ def api_toolchain_add_installed(body):
         vs.append({"Name": name, "Repo": repo or toolchain.DEFAULT_REPO, "Dir": dir_})
         prof["LlamaVariants"] = vs
         msg = "已添加已安装版本 %s(仓库 %s)→ %s" % (name, repo or toolchain.DEFAULT_REPO, dir_)
-    prof["ActiveLlamaVariant"] = name
-    prof["LlamaDir"] = dir_
+    # 扫描本机批量登记(CS Scan 登记语义): 只加进列表, 不切换当前选中的版本
+    activate = body.get("activate", True) is not False
+    if activate:
+        prof["ActiveLlamaVariant"] = name
+        prof["LlamaDir"] = dir_
     persist_config()
     HUB.log("[变体] " + msg)
-    return {"ok": True, "msg": msg, "dir": dir_}
+    return {"ok": True, "msg": msg, "dir": dir_, "active": prof.get("ActiveLlamaVariant")}
 
 
 def api_toolchain_dir_writeback(body):
@@ -1441,6 +1711,15 @@ def api_toolchain_dl_state(_body):
 def api_toolchain_dl_cancel(_body):
     """取消在途下载: 置旗后由下一个 1s tick 中止(不换源)。空闲时 cancelled=False。"""
     return {"ok": True, "cancelled": toolchain.dl_cancel()}
+
+
+# GET 专用路由(只读): 与 Windows 同名端点的 GET 语义对齐
+GET_ROUTES = {
+    "breaker": api_breaker_get,      # GET=查当前值; POST=设置
+    "profiles": api_profiles,         # 只读端点, 无 POST 项
+    "diag": api_diag,                 # 只读端点
+    "snapshot": api_snapshot_poll,    # GET=轮询截图结果; POST=发起截图
+}
 
 
 def api_health(_):
@@ -1723,6 +2002,14 @@ ROUTES = {
     ("toolchains/check_update",): api_toolchain_check_update,
     ("toolchains/update",): api_toolchain_update,
     ("toolchains/scan",): api_toolchain_scan,
+    ("breaker",): api_breaker_set,
+    ("profiles/use",): api_profiles_use,
+    ("llama/raw",): api_llama_raw,
+    ("dsh/status",): api_dsh_status,
+    ("dsh/backup",): api_dsh_backup,
+    ("dsh/restore",): api_dsh_restore,
+    ("window",): api_window,
+    ("snapshot",): api_snapshot,
     ("toolchains/dl_state",): api_toolchain_dl_state,
     ("toolchains/dl_cancel",): api_toolchain_dl_cancel,
     ("node/status",): api_node_status,
@@ -1786,13 +2073,14 @@ class Handler(BaseHTTPRequestHandler):
     # 只有 POST; 两种写法都受理, 跨端脚本才不必按平台分支(POST 那半边一直是主力, webui 只用 POST)。
     # 除 ping/status 外一律要 token: GET 不鉴权等于把运行日志与任务输出降级成"本机任意页面可读"
     # —— POST 面当初就是因为同样的问题才加上 X-Auth 的。
-    _GET_API = ("logs", "job")
+    _GET_API = ("logs", "job", "monitor", "preview", "profiles", "breaker", "llama/raw", "node/status",
+                "dsh/status", "diag", "snapshot")
 
     def _api_get(self, key):
         if key == "ping":
-            # 探活/端口发现, 免 token(与 Windows 侧 ping 同口径)。Linux 端没有内置 cli,
-            # cli 字段照样给但留空, 调用方可以无条件读这个键。
-            return self._send(200, {"ok": True, "app": "llamadsh-launcher-linux", "cli": ""})
+            # 探活/端口发现, 免 token(与 Windows 侧 ping 同口径)。cli 字段给 Linux 版用法。
+            return self._send(200, {"ok": True, "app": "llamadsh-launcher-linux",
+                                    "cli": "llamadsh-cli help  (或 python3 main.py cli help)"})
         if key == "status":
             # GET /api/status: 供客户端自举探测与轻量轮询使用(客户端 _probe 走 GET, 不带 token)
             try:
@@ -1804,7 +2092,10 @@ class Handler(BaseHTTPRequestHandler):
         if (self.headers.get("X-Auth") or "") != API_TOKEN:
             return self._send(401, {"ok": False, "error": "unauthorized"})
         try:
-            result = ROUTES[(key,)](_query_body(self.path.partition("?")[2]))
+            # GET 优先走只读路由(GET_ROUTES): 同名端点 GET=查询、POST=写入(Windows breaker 同口径);
+            # 只读端点(profiles/diag)没有 POST 项, 查 POST 表会 KeyError → 500
+            result = (GET_ROUTES.get(key) or ROUTES.get((key,)) or (lambda _b: {"ok": False, "error": "unknown api: " + key}))(
+                _query_body(self.path.partition("?")[2]))
         except Exception as ex:
             HUB.error_ex(ex, "API GET %s" % key)
             return self._send(500, {"ok": False, "error": str(ex)})

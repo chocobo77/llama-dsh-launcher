@@ -5443,6 +5443,162 @@ check("参数行 RowTip 必须带旗标名(CS RowTipText 同口径: --flag\\n说
 _c36a = toolchain._asset_candidates("http://127.0.0.1:1/f.bin")
 _c36b = toolchain._asset_candidates("https://github.com/ggml-org/llama.cpp/releases/download/b1/x.zip")
 _c36c = toolchain._asset_candidates("https://api.github.com/repos/a/b/releases/latest")
+# ============================================================
+# §37 Windows 功能对齐(界面/路由/窗口行为): 端点行为级 + 界面契约 + 反向对照。
+# ============================================================
+_c37 = main.CONFIG
+# 接缝本节自管: 前面某节会把 main.CONVERTER 换成函数且不还原(api_status 要读 .running)
+_conv37 = main.CONVERTER
+main.CONVERTER = types.SimpleNamespace(running=False)
+try:
+    main.CONFIG = {"CurrentProfile": "web", "Profiles": {
+        "web": {"DshDir": "/saved", "VramBreakerEnabled": False, "VramBreakerType": 0,
+                "VramBreakerValue": 90.0, "MinimizeToTray": True},
+        "p2": {"DshDir": "/x"}}}
+    _s37 = main.api_status({})
+    check("status 必须带 Windows 同名字段: lan_ip / vram_breaker",
+          isinstance(_s37.get("lan_ip"), str) and "." in _s37["lan_ip"]
+          and _s37["vram_breaker"] == {"enabled": False, "type": "pct", "value": 90.0, "triggered": False},
+          str({k: _s37.get(k) for k in ("lan_ip", "vram_breaker")}))
+    check("breaker GET: 回当前值(pct/gb 口径)",
+          main.api_breaker_get({})["type"] == "pct" and main.api_breaker_get({})["enabled"] is False, "")
+    _b37 = main.api_breaker_set({"enabled": True, "type": "gb", "value": 20})
+    check("breaker POST: 设置即时生效并写进当前方案(不落盘由调用方 config/save)",
+          _b37.get("enabled") is True and _b37.get("type") == "gb" and _b37.get("value") == 20.0
+          and "note" in _b37
+          and main.CONFIG["Profiles"]["web"]["VramBreakerType"] == 1
+          and main.CONFIG["Profiles"]["web"]["VramBreakerValue"] == 20.0, str(_b37))
+    check("breaker POST: percent 别名归一为 pct",
+          main.api_breaker_set({"type": "percent"})["type"] == "pct", "")
+    check("breaker POST: 空/未知字段/非法 type/非正数/非布尔 全部拒绝",
+          bool(main.api_breaker_set({}).get("error")) and bool(main.api_breaker_set({"bogus": 1}).get("error"))
+          and bool(main.api_breaker_set({"type": "tb"}).get("error"))
+          and bool(main.api_breaker_set({"value": 0}).get("error"))
+          and bool(main.api_breaker_set({"value": "abc"}).get("error"))
+          and bool(main.api_breaker_set({"enabled": "yes"}).get("error")), "")
+    _p37 = main.api_profiles({})
+    check("profiles GET: current/names/configs 三字段(Windows 同形)",
+          _p37["current"] == "web" and _p37["names"] == ["web", "p2"] and "p2" in _p37["configs"], str(_p37)[:120])
+    check("profiles/use: 缺名/未知名必须拒绝并列出可用方案",
+          "缺" in (main.api_profiles_use({}).get("error") or "")
+          and "p2" in (main.api_profiles_use({"name": "nope"}).get("error") or ""), "")
+    _old_pc37, _old_persist37 = main.persist_config, None
+    main.persist_config = lambda: None
+    try:
+        _u37 = main.api_profiles_use({"name": "p2"})
+    finally:
+        main.persist_config = _old_pc37
+    check("profiles/use: 切换当前方案并回执", _u37.get("ok") is True and main.CONFIG["CurrentProfile"] == "p2", str(_u37))
+    main.CONFIG["CurrentProfile"] = "web"
+    _d37 = main.api_dsh_status({})
+    check("dsh/status: running/status/pid/dir/url 形状(Windows 同形)",
+          _d37.get("ok") is True and "running" in _d37 and "status" in _d37 and _d37.get("dir") == "/saved"
+          and _d37.get("url", "").endswith(":3080"), str(_d37)[:140])
+    check("llama/raw: 非法 path 与离线都必须如实拒绝",
+          "仅支持" in (main.api_llama_raw({"path": "nope"}).get("error") or "")
+          and (main.api_llama_raw({"path": "slots"}).get("error") or "") != "", "")
+    check("dsh/backup inspect: 坏路径如实拒绝", bool(main.api_dsh_backup({"inspect": "/no/such.zip"}).get("error")), "")
+    check("dsh/restore: 缺 zip 拒绝", "zip" in (main.api_dsh_restore({}).get("error") or ""), "")
+    _old_dsh_st37 = main.DSH.status
+    main.DSH.status = "running"
+    try:
+        _rr37 = main.api_dsh_restore({"zip": "/no/such.zip"})
+    finally:
+        main.DSH.status = _old_dsh_st37
+    check("dsh/restore: DSH 运行中必须拒绝并带 code=dsh_running(Windows 同口径)",
+          _rr37.get("code") == "dsh_running" and "job" not in _rr37, str(_rr37)[:120])
+    _g37 = main.api_diag({})
+    check("diag: 诊断文本含标题/版本/系统/日志目录与三段日志(复制诊断用)",
+          _g37.get("ok") is True and "LlamaDSH Launcher 诊断信息" in _g37["text"]
+          and "程序版本" in _g37["text"] and "run.log" in _g37["text"] and "error.log" in _g37["text"]
+          and "crash.log" in _g37["text"], str(_g37)[:120])
+    check("window: 非法 action 拒绝", bool(main.api_window({"action": "fly"}).get("error")), "")
+    # 扫描登记不切换当前变体(CS Scan 登记语义)
+    main.CONFIG["Profiles"]["web"]["LlamaVariants"] = [{"Name": "keep-me", "Dir": "/tmp/k", "Repo": ""}]
+    main.CONFIG["Profiles"]["web"]["ActiveLlamaVariant"] = "keep-me"
+    main.CONFIG["Profiles"]["web"]["LlamaDir"] = "/tmp/k"
+    main.persist_config = lambda: None
+    try:
+        _a37 = main.api_toolchain_add_installed({"name": "llama-b12774x",
+                                                 "dir": os.path.join(_fx36, "prism-b936"),
+                                                 "repo": "", "activate": False})
+    finally:
+        main.persist_config = _old_pc37
+    check("add_installed activate:false → 只加列表, 不切换当前变体(扫描登记不抢当前)",
+          _a37.get("ok") is True and main.CONFIG["Profiles"]["web"]["ActiveLlamaVariant"] == "keep-me"
+          and main.CONFIG["Profiles"]["web"]["LlamaDir"] == "/tmp/k", str(_a37)[:140])
+finally:
+    main.CONFIG = _c37
+    main.CONVERTER = _conv37
+
+_src37 = io.open("main.py", encoding="utf-8").read()
+check("GET 路由表必须含 Windows 同名只读端点(monitor/preview/profiles/breaker/llama·raw/node·status/dsh·status/diag)",
+      all(k in _src37 for k in ('"monitor", "preview", "profiles", "breaker", "llama/raw", "node/status"',
+                                '"dsh/status", "diag"')), "")
+_js37 = io.open("webui/app.js", encoding="utf-8").read()
+_i37 = io.open("webui/index.html", encoding="utf-8").read()
+check("界面必须有 Windows 同款入口: 局域网共享卡/重启 Llama·DSH/📷/备份·恢复插件环境",
+      all(x in _i37 for x in ('id="btnLanShare"', 'id="inLanApiKey"', 'id="lblLanHint"',
+                              'id="btnLlamaRestart"', 'id="btnDshRestart"',
+                              'id="btnSnapshot"', 'id="btnDshBackupCfg"', 'id="btnDshRestoreCfg"',
+                              'id="monBarCaption"')), "")
+check("局域网共享: 判定=host 勾选且值 0.0.0.0; 密钥框与 api-key 参数双向镜像",
+      'x.role === "host"' in _js37 and '"0.0.0.0"' in _js37 and '"127.0.0.1"' in _js37
+      and 'UI_VAL["api-key"] = { Enabled: $("inLanApiKey").value.length > 0' in _js37
+      and "未设 API 密钥" in _js37, "")
+check("重启: 停止确认 + 等彻底退出(25s/40s 超时后重探) + 失败取消重启",
+      "async function restartLlama" in _js37 and "async function restartDsh" in _js37
+      and 'waitGone("llama", 25000)' in _js37 and 'waitGone("dsh", 40000)' in _js37
+      and "已取消重启" in _js37 and "确定要停止 Llama 服务吗" in _js37, "")
+check("推理状态条只摆真实量: 不得再出现写死的假进度, 且带语义标签(SetMonBar 同语义)",
+      '"40%"' not in _js37 and "setMonBar" in _js37
+      and all(x in _js37 for x in ('"Prompt 预填充进度"', '"生成配额进度"', '"上下文占用"')), "")
+check("托盘行为保持用户原设计: 关窗恒收进托盘, 不引入「关闭最小化到托盘」开关与关窗即退出路径",
+      "chkMinimizeToTray" not in _js37 and "chkMinimizeToTray" not in _i37
+      and "quit_app_from_window" not in io.open("client.py", encoding="utf-8").read()
+      and "MinimizeToTrayExplicit" not in _src37, "")
+check("扫描弹窗: 未登记默认勾选、已登记置灰、名称去重、不切换当前(activate:false)",
+      'disabled" : "checked"' in _js37 and 'activate: false' in _js37 and '" (" + n + ")"' in _js37, "")
+check("模型自动填充: alias 不覆盖手改 + mmproj 仅在为空时自动关联",
+      "async function autoFillModel" in _js37 and "cur === _lastAutoAlias" in _js37
+      and '!$("inMmproj").value.trim()' in _js37, "")
+check("Node 状态三态文案对齐 Windows(✅/⚠️/❌ 与 ⬆ 可更新)",
+      "⬆ 可更新" in _js37 and "不满足要求（DSH 需要 v24+）" in _js37 and "未找到 pnpm" in _js37, "")
+# 截图管线: GET 路由表 + 标记往返(行为级)
+import tempfile as _tf37
+_md37 = main._marker_dir()
+for _n37 in ("snapshot", "snapshot-result"):
+    try: os.remove(os.path.join(_md37, _n37))
+    except OSError: pass
+check("GET 专用路由: breaker=查询(不是设置) / profiles / diag / snapshot 只读端点不得 500",
+      main.GET_ROUTES.get("breaker") is main.api_breaker_get
+      and main.GET_ROUTES.get("profiles") is main.api_profiles
+      and main.GET_ROUTES.get("diag") is main.api_diag
+      and main.GET_ROUTES.get("snapshot") is main.api_snapshot_poll
+      and set(main.Handler._GET_API) >= {"profiles", "breaker", "diag", "snapshot", "dsh/status", "llama/raw"}, "")
+check("截图: 零尺寸矩形拒绝(监测页没显示时如实报错)",
+      bool(main.api_snapshot({"x": 0, "y": 0, "w": 0, "h": 0}).get("error")), "")
+_q37 = main.api_snapshot({"x": 10, "y": 20, "w": 300, "h": 200})
+_m37 = os.path.join(_md37, "snapshot")
+check("截图: 请求落成标记(窗口壳轮询取走)", _q37.get("queued") is True and os.path.isfile(_m37), str(_q37))
+check("截图: 轮询在无结果时 done=False", main.api_snapshot_poll({}).get("done") is False, "")
+with open(os.path.join(_md37, "snapshot-result"), "w", encoding="utf-8") as _f37:
+    json.dump({"ok": False, "fallback": "svg", "error": "x"}, _f37)
+_r37 = main.api_snapshot({"poll": True})
+check("截图: 轮询取回窗口壳结果且不被服务层改写 ok(失败必须仍是失败), 取后即清",
+      _r37.get("done") is True and _r37.get("ok") is False and _r37.get("fallback") == "svg"
+      and not os.path.exists(os.path.join(_md37, "snapshot-result")), str(_r37))
+try: os.remove(_m37)
+except OSError: pass
+_cl37 = io.open("client.py", encoding="utf-8").read()
+check("窗口壳: 缺 python3-gi-cairo 时必须立即回执回退(不得让页面等到超时)",
+      "import gi._gi_cairo" in _cl37 and '"fallback": "svg"' in _cl37, "")
+check("webui: 截图回退路径(窗口壳不可用/缺能力 → 矢量快照并说明原因)",
+      "async function snapshotSvgFallback" in _js37 and 'r.fallback === "svg"' in _js37, "")
+_cli37 = io.open("cli.py", encoding="utf-8").read()
+check("Linux 内置 CLI: 命令集与退出码契约(0/1/2/3)随包发布",
+      os.path.isfile("llamadsh-cli") and "cli_main" in _cli37 and "LLAMADSH_AGENT_TIMEOUT" in _cli37, "")
+
 check("候选链: 非 GitHub 域族(本地/自建源)恒单候选直连, GitHub 资产与 API 照常带镜像",
       _c36a == ["http://127.0.0.1:1/f.bin"]
       and len(_c36b) > 1 and all("github.com" in u for u in _c36b)
