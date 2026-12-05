@@ -1560,8 +1560,14 @@ def api_toolchain_check_update(body):
         "按目录里已装的" if backend_src == "detected" else "按显卡/手选",
         ("；⚠ 该目录另被变体共用: %s" % "、".join(shared)) if shared else ""))
     try:
-        release = toolchain.fetch_latest_llama_release(repo, backend, None)
+        release = toolchain.fetch_latest_llama_release(repo, backend, None,
+                                                       strict_backend=(backend_src == "detected"))
     except Exception as ex:
+        if "已禁止回退成别的后端" in str(ex):
+            HUB.log("[更新] 变体「%s」: %s" % (name, ex))
+            return {"error": str(ex), "cause": "no_backend_asset", "variant": name, "dir": dir_,
+                    "hint": "等上游出这个后端的包, 或在「Llama 后端」里手动换成你想装的后端后"
+                            "用「＋ 安装新变体」另装一份(不要直接覆盖现有目录)。"}
         # 分叉: 仓库确实没有 Releases(源码 fork 常态, releases/latest 直连 404)≠ 网络问题。
         # 探测预算封顶 10s: 它叠在上游已耗尽的 ~22s 之后, 不设上限会突破前端超时,
         # fork 引导弹窗还没返回就被浏览器中止(OCR 评审 2026-11-21)。
@@ -1644,7 +1650,8 @@ def api_toolchain_update(body):
             % (name, dir_, repo, backend, "按目录里已装的" if backend_src == "detected" else "按显卡/手选"))
 
     def job(jl):
-        ok, msg = updates.llama_update(dir_, HUB.log, jl, repo=repo, backend=backend)
+        ok, msg = updates.llama_update(dir_, HUB.log, jl, repo=repo, backend=backend,
+                                       strict_backend=(backend_src == "detected"))
         if ok:
             # 登记项记下本次装上的 build 与后端(CS 更新后回写 v.Build 同语义),
             # 引擎管理表的 Build/后端列不必每次都跑 llama-server --version

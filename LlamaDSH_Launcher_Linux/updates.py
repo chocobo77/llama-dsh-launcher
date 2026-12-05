@@ -341,8 +341,10 @@ def llama_latest_version():
     return p["build"], p["tag"]
 
 
-def llama_update(llama_dir, log, job_log, repo=None, backend=None):
-    """标准版更新: 委托 toolchain 完整链(后端挑选/.part/对账/磁盘预检/build 硬校验)。"""
+def llama_update(llama_dir, log, job_log, repo=None, backend=None, strict_backend=False):
+    """标准版更新: 委托 toolchain 完整链(后端挑选/.part/对账/磁盘预检/build 硬校验)。
+
+    strict_backend=True: 目录里装的是什么后端就只收那个后端的包(不跨后端回退)。"""
     import toolchain as _tc
     repo = repo or _tc.DEFAULT_REPO
     local = llama_local_version(llama_dir)
@@ -354,7 +356,8 @@ def llama_update(llama_dir, log, job_log, repo=None, backend=None):
     if expected_prefix:
         log("[更新] tag 前缀过滤: %s" % ("官方" if expected_prefix == "" else expected_prefix.rstrip("-")))
     try:
-        release = _tc.fetch_latest_llama_release(repo, backend, job_log, expected_prefix)
+        release = _tc.fetch_latest_llama_release(repo, backend, job_log, expected_prefix,
+                                                 strict_backend=strict_backend)
     except Exception as ex:
         return False, "无法获取上游版本: %s" % ex
     latest = release.get("build", 0)
@@ -462,10 +465,14 @@ def dsh_set_upstream(dsh_dir, url=""):
     remotes = [r for r in (remotes or "").split("\n") if r.strip()]
     if remotes:
         return False, "该仓库已有远端(%s), 不覆盖; 请直接点检查更新" % ", ".join(remotes)
-    # 地址形态不限(https / git@ / 本地路径 / 自建源都合法), 只挡会被 git 当成选项的 "-" 开头
-    # 与含空白/控制字符的串
-    if url.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in url):
-        return False, "远端地址非法: %r" % url
+    # 地址形态: 只放行常见协议(2026-12-06 审查: 任意串会给 ext::/ssh:: 这类 transport
+    # helper 留门 —— ext::<命令> 会在下一次 fetch 时把命令当 shell 跑)。
+    low = url.lower()
+    ok_scheme = (low.startswith("https://") or low.startswith("http://")
+                 or low.startswith("git@") or low.startswith("ssh://")
+                 or low.startswith("file://") or (url.startswith("/") and os.path.exists(url)))
+    if not ok_scheme or url.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        return False, ("远端地址非法或协议不受支持(仅 https/http/git@/ssh/file 与本地路径): %r" % url)
     rc, out = _run_git(dsh_dir, ["remote", "add", "origin", url], 30)
     if rc != 0:
         return False, "git remote add 失败: " + (out or "")[-400:]
@@ -477,9 +484,47 @@ def _dsh_is_snapshot(dsh_dir):
 
     这种仓库 pull --ff-only 永远不可能成功( ahead≥1 且没有共同祖先 ), 更新只能是
     "保留快照分支 → 把当前分支对齐到上游"。
+
+    2026-12-06 审查补充: 单提交还有两种不是快照的形态 —— `git clone --depth 1` 的浅克隆
+    (正是官方安装文档教的装法!)和用户自己建的孤儿分支。浅克隆与上游**有**共同历史,
+    走 pull --ff-only 完全可行, 误判成快照会把 stash/pop 的正常更新路径换成 reset --hard,
+    且脏树时直接拒绝。所以单提交只是初筛, 最终以 fetch 后"有没有 merge-base"为准。
     """
     rc, n, _ = _git(dsh_dir, "rev-list", "--count", "HEAD")
     return rc == 0 and (n or "").strip() == "1"
+
+
+def _dsh_unrelated(dsh_dir, remote_ref_fmt, branch):
+    """HEAD 与上游分支**没有共同祖先**(才是真快照); 传入的 ref 格式串里 %s 会被替换。
+
+    浅克隆(--depth 1)会误触发单提交判定, 这里用 merge-base 分流: 有共同祖先就不是快照。
+    """
+    if not _dsh_is_snapshot(dsh_dir):
+        return False
+    rc, out, _ = _git(dsh_dir, "merge-base", "HEAD", remote_ref_fmt % branch)
+    return rc != 0
+
+
+def _pack_dir(cwd):
+    return os.path.join(cwd, ".git", "objects", "pack")
+
+
+class _PackScan:
+    """启动抓取前登记 tmp_pack_* 名单, 超时清理时只删名单之外新增的。"""
+
+    def __init__(self):
+        self.cwd = ""
+        self.before = set()
+
+    def snapshot(self):
+        try:
+            self.before = {f for f in os.listdir(_pack_dir(self.cwd))
+                           if f.startswith("tmp_pack_")}
+        except OSError:
+            self.before = set()
+
+
+_pack_scan = _PackScan()     # 名单登记/超时清理共用同一实例(由 _git_fetch_budget 独占使用)
 
 
 def _git_fetch_budget(args, cwd, timeout):
@@ -489,6 +534,8 @@ def _git_fetch_budget(args, cwd, timeout):
     孤儿继续往 .git/objects/pack/tmp_pack_* 里写(2026-12-05 实测: 父进程死了 index-pack 还在跑),
     既占带宽又留几十 MB 的半截包。所以开独立进程组, 超时 killpg, 再清掉本次留下的 tmp_pack。
     """
+    _pack_scan.cwd = cwd
+    _pack_scan.snapshot()
     p = subprocess.Popen(["git"] + list(args), cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          text=True, start_new_session=True)
     timed_out = False
@@ -505,17 +552,36 @@ def _git_fetch_budget(args, cwd, timeout):
         except Exception:
             err = ""
         err = (err or "") + "\n(超过 %ds 未完成, 已中止)" % timeout
-        pack_dir = os.path.join(cwd, ".git", "objects", "pack")
+        # 只删**本次抓取期间出现的** tmp_pack(2026-12-06 审查): 整目录 glob 会把并发的另一
+        # 个 git(用户自己的 pull/clone, 或启动器自己的镜像抓取)正在写的半截包一并 unlink
         try:
-            for f in glob.glob(os.path.join(pack_dir, "tmp_pack_*")):
-                # 只清"刚死的这组"留下的: 仍在被别的 git 进程写的(极少数)动不了就跳过
+            now = {f for f in os.listdir(_pack_dir(cwd)) if f.startswith("tmp_pack_")}
+            for f in sorted(now - _pack_scan.before):
                 try:
-                    os.remove(f)
+                    os.remove(os.path.join(_pack_dir(cwd), f))
                 except OSError:
                     pass
-        except Exception:
+        except OSError:
             pass
     return p.returncode, err or "", timed_out
+
+
+def _prune_stale_mirrors(dsh_dir):
+    """删掉上游已不存在的 refs/mirrors/<branch>(审查 2026-12-06)。
+
+    镜像 refspec `+refs/heads/*:refs/mirrors/*` 的 fetch --prune 只在"这次 fetch 的 refspec"
+    范围内修剪, 且直连(origin)抓取根本不写 mirrors —— 陈旧镜像 ref 靠这里显式清: 逐个
+    mirrors ref 找它在 refs/heads/*(上次抓下来的完整上游分支表)里的对应项, 缺了就删。
+    """
+    rc, names, _ = _git(dsh_dir, "for-each-ref", "--format=%(refname)", "refs/mirrors/")
+    if rc != 0 or not names:
+        return
+    rc, heads, _ = _git(dsh_dir, "for-each-ref", "--format=%(refname:short)", "refs/heads/")
+    have = set((heads or "").split())
+    for full in (names or "").split():
+        short = full[len("refs/mirrors/"):]
+        if short not in have:
+            _git(dsh_dir, "update-ref", "-d", full)
 
 
 def _dsh_fetch(dsh_dir, direct_timeout=120):
@@ -528,9 +594,12 @@ def _dsh_fetch(dsh_dir, direct_timeout=120):
     # 也能"细水长流"——全量历史拉了 4 分钟还没完, 同一份历史走镜像快的时候 ~35s。低速守卫对
     # 后者无效, 所以整体也封顶: 超时即整组杀掉转镜像。
     rc, err, _ = _git_fetch_budget(
+        # --prune 也清 refs/mirrors/*(2026-12-06 审查: 镜像 refspec 从不修剪, 上游删分支后
+        # 陈旧 ref 会被 check_update 当更新目标; refmap 空过拉不回任何 ref, prune 负责删陈旧)
         ["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=20", "fetch", "origin", "--prune"],
         dsh_dir, direct_timeout)
     if rc == 0:
+        _prune_stale_mirrors(dsh_dir)
         return "origin/%s", ""
     try:
         origin = subprocess.run(["git", "remote", "get-url", "origin"], cwd=dsh_dir,
@@ -542,9 +611,10 @@ def _dsh_fetch(dsh_dir, direct_timeout=120):
         tried.append(candidate)
         # 首次要抓全量历史(3 万提交), 实测 35s~96s 不等; 给到 240s
         mrc, merr, _ = _git_fetch_budget(
-            ["-c", "http.version=HTTP/1.1", "fetch", "--no-tags", candidate,
-             "+refs/heads/*:refs/mirrors/*"], dsh_dir, 240)
+            ["-c", "http.version=HTTP/1.1", "fetch", "--prune", "--no-tags", "--prune-reflog",
+             "--refmap=", candidate, "+refs/heads/*:refs/mirrors/*"], dsh_dir, 240)
         if mrc == 0:
+            _prune_stale_mirrors(dsh_dir)
             return "refs/mirrors/%s", ""
         errs.append("%s: %s" % (candidate, (merr or "").strip()[-200:]))
     return "", "fetch 失败(直连与镜像均不可达)\n直连: %s\n镜像: %s" % (
@@ -624,13 +694,30 @@ def dsh_check_update(dsh_dir):
             return {"error": "仓库处于 detached HEAD 状态,无法比对更新", "cause": "detached"}
         head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=dsh_dir,
                               capture_output=True, text=True, timeout=15).stdout.strip()
-        cnt = subprocess.run(["git", "rev-list", "--left-right", "--count", "HEAD...%s" % (remote_ref % branch)],
-                             cwd=dsh_dir, capture_output=True, text=True, timeout=30).stdout.strip()
+        upstream = remote_ref % branch
+        # 单提交但与上游有共同祖先(典型: --depth 1 浅克隆): 走普通 pull 路径, 不进快照对齐。
+        # behind 先照常比较; 只是**浅克隆的比较不完整**(没抓全历史), 在响应里声明 shallow,
+        # 前端不拿这个数说"已是最新", 而是提示"深化后再拉"(dsh_pull 对浅克隆先 --deepen)。
+        shallow = _dsh_is_snapshot(dsh_dir) and not _dsh_unrelated(dsh_dir, remote_ref, branch)
+        rl = subprocess.run(["git", "rev-list", "--left-right", "--count", "HEAD...%s" % upstream],
+                            cwd=dsh_dir, capture_output=True, text=True, timeout=30)
+        if rl.returncode != 0:
+            # 2026-12-06 审查发现: 失败不能按 0/0 走 —— 本地分支名不叫 master/main 而上游只有
+            # master 时, 旧代码会把"没比上"报成"已是最新", 永远不给更新入口
+            return {"error": "与上游比对失败(本地分支 %s 在上游不存在?): %s" % (
+                branch, ((rl.stderr or "").strip()[-200:] or rl.returncode)),
+                    "cause": "no_upstream_branch", "branch": branch}
+        cnt = (rl.stdout or "").strip()
         ahead, behind = (cnt.split() + ["0", "0"])[:2]
-        return {"branch": branch, "head": head[:8], "ahead": int(ahead), "behind": int(behind),
+        # snapshot 的对外含义是"更新走对齐(reset --hard)", 浅克隆走 pull, 所以浅克隆必须报
+        # snapshot=False(2026-12-06 审查: 浅克隆快照判定双真会把前端引进对齐对话框)
+        out = {"branch": branch, "head": head[:8], "ahead": int(ahead), "behind": int(behind),
                 "build_baseline": _build_head_short(),
                 "compared_via": "mirror" if remote_ref != "origin/%s" else "origin",
-                "snapshot": _dsh_is_snapshot(dsh_dir)}
+                "snapshot": bool(_dsh_is_snapshot(dsh_dir)) and not shallow}
+        if shallow:
+            out["shallow"] = True
+        return out
     except Exception as ex:
         return {"error": str(ex), "cause": "compare"}
 
@@ -707,6 +794,8 @@ def _mirror_urls(origin):
             out.append(url)
 
     custom = os.environ.get("LLAMADSH_GIT_MIRROR") or ""
+    if not custom:
+        return []
     for item in custom.split(";"):
         item = item.strip()
         if not item:
@@ -751,8 +840,19 @@ def dsh_pull(dsh_dir, log=None):
     cause, hint = dsh_git_state(dsh_dir)
     if cause:
         return False, _DSH_CAUSE_MSG.get(cause, "DSH 仓库状态无法更新") + (("\n" + hint) if hint else "")
+    brc0, branch0 = _run_git(dsh_dir, ["rev-parse", "--abbrev-ref", "HEAD"], 15)
+    if brc0 == 0 and branch0 and branch0 != "HEAD":
+        ref0, err0 = _dsh_fetch(dsh_dir)
+        if not err0 and not _dsh_unrelated(dsh_dir, ref0, branch0):
+            # 浅克隆等"有共同历史"的单提交仓库: 深化后再正常 pull, 不走快照对齐
+            rc0, out0 = _run_git(dsh_dir, ["fetch", "--deepen", "200", "origin"], 600)
+            if rc0 == 0:
+                rc0, out0 = _run_git(dsh_dir, ["pull", "--ff-only"], 600)
+                if rc0 == 0:
+                    return True, (out0 or "浅克隆已深化并更新")[-500:]
+            # 深化失败/被黑洞: 常规镜像路径在下面统一处理(它们对浅克隆同样有效)
     if _dsh_is_snapshot(dsh_dir):
-        # 单提交快照与上游无共同祖先, pull --ff-only 必然失败: 走"备份分支 + 对齐"
+        # 单提交且与上游无共同祖先: pull --ff-only 必然失败, 走"备份分支 + 对齐"
         return _dsh_resync_snapshot(dsh_dir, log)
     rc, out = _run_git(dsh_dir, ["pull", "--ff-only"], 240)
     stashed = False

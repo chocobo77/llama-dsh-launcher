@@ -5742,7 +5742,8 @@ check("对齐后再检查: 已是最新(behind=0, 非快照), 走回普通 pull 
 _js39 = io.open(os.path.join("webui", "app.js"), encoding="utf-8").read()
 check("webui: 无远端对话框给'指向上游并检查', 单提交快照给'对齐到上游'而不是'有未推送提交'",
       'api("update/dsh_remote"' in _js39 and "r.cause === \"no_remote\" && r.adoptable" in _js39
-      and "if (r.snapshot) {" in _js39 and _js39.index("if (r.snapshot) {") < _js39.index("if (r.ahead > 0) {"), "")
+      and "if (r.snapshot) {" in _js39
+      and _js39.index("if (r.snapshot) {") < _js39.index("if (r.ahead > 0 && !r.snapshot) {"), "")
 check("路由表: update/dsh_remote 已注册(前端有入口但服务端没路由 = 一键指向必 404)",
       ("update/dsh_remote",) in main.ROUTES, "")
 # 直连低速守卫: 被黑洞的直连必须在 lowSpeedTime 内让位给镜像, 而不是等满 120s
@@ -5864,18 +5865,20 @@ _prof40 = {"LlamaVariants": [{"Name": "甲-ROCm", "Repo": "ggml-org/llama.cpp", 
 _saved_tc40 = {n: getattr(toolchain, n) for n in
                ("fetch_latest_llama_release", "local_build", "inside_git_checkout", "is_internal_or_foreign_dir")}
 _saved_lu40 = updates.llama_update
-_fetch40, _apply40 = [], []
+_fetch40, _apply40, _strict40 = [], [], []
 _cfg40 = main.CONFIG
 _cur40 = main.current_profile
 try:
     main.CONFIG = {"CurrentProfile": "t40", "Profiles": {"t40": _prof40}}
     main.current_profile = lambda: ("t40", _prof40)
-    toolchain.fetch_latest_llama_release = lambda repo, backend, jl, *a, **k: (_fetch40.append((repo, backend)) or
-                                                                               {"build": 13000, "tag": "b13000", "asset_name": "a-%s.tar.gz" % backend, "size": 1})
+    toolchain.fetch_latest_llama_release = lambda repo, backend, jl, *a, **k: (
+        _fetch40.append((repo, backend)), _strict40.append(k.get("strict_backend", False))) and None or \
+        {"build": 13000, "tag": "b13000", "asset_name": "a-%s.tar.gz" % backend, "size": 1}
     toolchain.local_build = lambda d: 11960
     toolchain.inside_git_checkout = lambda d, *a, **k: False
     toolchain.is_internal_or_foreign_dir = lambda d: (False, "")
-    updates.llama_update = lambda d, log, jl, repo=None, backend=None: (_apply40.append((d, repo, backend)) or (True, "ok"))
+    updates.llama_update = lambda d, log, jl, repo=None, backend=None, strict_backend=False: (
+        _apply40.append((d, repo, backend, strict_backend)) or (True, "ok"))
     _v40, _n40, _e40 = main._pick_variant({"name": "乙-Vulkan"})
     check("点名变体: 传 name 就按名字选(与激活变体无关), 没传取激活的, 名字不存在如实报错",
           _n40 == "乙-Vulkan" and _v40 is _prof40["LlamaVariants"][1]
@@ -5885,7 +5888,7 @@ try:
     check("检查更新(点名乙): 查的是乙的目录, 后端按乙目录里实际装的 vulkan, 不是激活甲的 rocm",
           _fetch40 == [("ggml-org/llama.cpp", "vulkan")] and _r40.get("variant") == "乙-Vulkan"
           and _r40.get("dir") == os.path.join(_fx40, "vk") and _r40.get("backend") == "vulkan"
-          and _r40.get("backend_source") == "detected", str(_r40)[:300])
+          and _r40.get("backend_source") == "detected" and _strict40 == [True], str(_r40)[:300])
     _r40b = main.api_toolchain_check_update({"name": "丙-共用"})
     check("共用目录: 检查结果点名同目录的其它变体(前端据此不弹更新框)",
           _r40b.get("shared_with") == ["乙-Vulkan"] and _r40b.get("dir") == os.path.join(_fx40, "vk"), str(_r40b)[:200])
@@ -5901,18 +5904,161 @@ try:
             break
         time.sleep(0.05)
     check("更新(点名乙): 真正下发的目标是乙的目录 + 乙目录里已装的 vulkan 包(不是激活甲的 rocm 目录)",
-          bool(_jid40) and _apply40 == [(os.path.join(_fx40, "vk"), "ggml-org/llama.cpp", "vulkan")]
+          bool(_jid40) and _apply40 == [(os.path.join(_fx40, "vk"), "ggml-org/llama.cpp", "vulkan", True)]
           and main.JOBS[_jid40]["status"] == "done" and (main.JOBS[_jid40]["result"] or {}).get("variant") == "乙-Vulkan",
           str(_apply40))
     _r40c = main.api_toolchain_check_update({"name": "甲-ROCm"})
     check("反向对照: 点名甲(ROCm 目录)查到的后端是 rocm —— 同一仓库不同目录各按各的",
-          _r40c.get("backend") == "rocm" and _r40c.get("shared_with") == [], str(_r40c)[:200])
+          _r40c.get("backend") == "rocm" and _r40c.get("shared_with") == [] and _strict40[-1] is True, str(_r40c)[:200])
 finally:
     main.CONFIG = _cfg40
     main.current_profile = _cur40
     for _n40x, _f40x in _saved_tc40.items():
         setattr(toolchain, _n40x, _f40x)
     updates.llama_update = _saved_lu40
+
+# 严格后端(审查发现): 只"按目录探测的后端去选包"还不够 —— pick_assets 原先找不到对应后端的包会
+# 回退到别的后端(ROCm 找不到就退 Vulkan), 照样把 ROCm 安装换掉。detected 来源必须 strict。
+_as40 = [{"name": n, "size": 1} for n in
+         ("llama-b13000-bin-ubuntu-vulkan-x64.tar.gz", "llama-b13000-bin-ubuntu-rocm-10.0-x64.tar.gz")]
+_vk40 = [_as40[0]]
+check("严格后端选包: 目录装的是 ROCm 而上游只有 Vulkan 包 → 不选任何包; 有 ROCm 包时选 ROCm; 要 Vulkan 时不拿 ROCm",
+      toolchain.pick_assets(_vk40, "rocm", strict=True)["main"] is None
+      and (toolchain.pick_assets(_as40, "rocm", strict=True)["main"] or "").endswith("rocm-10.0-x64.tar.gz")
+      and "vulkan" in (toolchain.pick_assets(_as40, "vulkan", strict=True)["main"] or ""), "")
+check("反向对照: 非严格(新装变体/显卡自动)照旧允许回退 —— 放宽只限 detected 来源",
+      "vulkan" in (toolchain.pick_assets(_vk40, "rocm")["main"] or "")
+      and "rocm" in (toolchain.pick_assets([_as40[1]], "vulkan")["main"] or ""), "")
+_gh40 = toolchain.gh_api
+toolchain.gh_api = lambda path, timeout=10: (
+    {"tag_name": "b13000", "assets": _vk40} if "releases/latest" in path or "tags/b13000" in path else [])
+try:
+    _rel40 = ""
+    try:
+        toolchain.fetch_latest_llama_release("o/r", "rocm", None, None, strict_backend=True)
+        _rel40 = "no-raise"
+    except Exception as ex:
+        _rel40 = str(ex)
+finally:
+    toolchain.gh_api = _gh40
+check("查询链贯穿 strict: 上游只有 Vulkan 包时, 严格模式抛错且文案点明已禁止回退(非严格回退已由上一条选包断言覆盖)",
+      "已禁止回退成别的后端" in _rel40, str(_rel40[:160]))
+# 41. eef2f6a 审查修复的行为级回归(2026-12-06): P1 比较失败报"已是最新" / shallow 克隆误判快照 /
+#     tmp_pack 并发误删 / refs/mirrors 陈旧 / ext:: 协议门 / 递归重读目录输入。
+_up41 = os.path.join(_tmp, "up41")
+_seed41 = os.path.join(_tmp, "seed41")
+_sp24.run(["git", "init", "-q", "--bare", "-b", "master", _up41], capture_output=True)
+os.makedirs(_seed41)
+_io41 = io.open(os.path.join(_seed41, "a.txt"), "w", encoding="utf-8"); _io41.write("1\n"); _io41.close()
+_git24(_seed41, "init", "-q", "-b", "master"); _git24(_seed41, "add", "a.txt")
+_git24(_seed41, "commit", "-q", "-m", "c1"); _git24(_seed41, "remote", "add", "origin", _up41)
+_git24(_seed41, "push", "-q", "origin", "master")
+_io41 = io.open(os.path.join(_seed41, "a.txt"), "w", encoding="utf-8"); _io41.write("2\n"); _io41.close()
+_git24(_seed41, "commit", "-q", "-am", "c2"); _git24(_seed41, "push", "-q", "origin", "master")
+
+# 41.1 shallow 克隆(单提交但与上游有共同历史): 不得被判成快照, 检查要给出 shallow 可拉取形态
+_sh41 = os.path.join(_tmp, "shallow41")
+# 本地路径克隆会忽略 --depth(必须 file:// 才触发浅克化), 与真实场景(远程)一致
+_sp24.run(["git", "clone", "-q", "--depth", "1", "-b", "master", "file://" + _up41, _sh41], capture_output=True)
+_r41s = updates.dsh_check_update(_sh41)
+check("shallow 克隆(单提交但有共同祖先): 不报错、不标 snapshot、带 shallow 标记(走深化+pull, 不走 reset --hard)",
+      not _r41s.get("error") and _r41s.get("snapshot") is False and _r41s.get("shallow") is True,
+      str(_r41s)[:200])
+# 推一个新提交让浅克隆真的"有得更", 再验检查给出 behind=1
+_io41 = io.open(os.path.join(_seed41, "a.txt"), "w", encoding="utf-8"); _io41.write("c3\n"); _io41.close()
+_git24(_seed41, "commit", "-q", "-am", "c3"); _git24(_seed41, "push", "-q", "origin", "master")
+_r41s2 = updates.dsh_check_update(_sh41)
+check("浅克隆落后新提交: 检查报 behind=1 且仍不标 snapshot", not _r41s2.get("error")
+      and _r41s2.get("behind") == 1 and _r41s2.get("snapshot") is False and _r41s2.get("shallow") is True,
+      str(_r41s2)[:200])
+_l41 = []
+_ok41s, _m41s = updates.dsh_pull(_sh41, _l41.append)
+check("shallow 克隆点更新: 深化后 pull --ff-only 成功(内容到 c2), 没有创建 launcher-snapshot-* 分支",
+      _ok41s is True and io.open(os.path.join(_sh41, "a.txt"), encoding="utf-8").read() == "c3\n"
+      and not _git24(_sh41, "branch", "--list", "launcher-snapshot-*").stdout.split()
+      and int(_git24(_sh41, "rev-list", "--count", "HEAD").stdout.strip()) >= 2, str((_ok41s, _m41s[:120])))
+
+# 41.2 本地分支名上游不存在(rev-list 必然失败): 必须报 no_upstream_branch, 不能 0/0 → "已是最新"
+_br41 = os.path.join(_tmp, "weirdbranch41")
+_sp24.run(["git", "clone", "-q", _up41, _br41], capture_output=True)
+_git24(_br41, "checkout", "-q", "-b", "local-only")
+_r41w = updates.dsh_check_update(_br41)
+check("本地分支上游没有同名分支: cause=no_upstream_branch 并点名分支名, ahead/behind 不再伪造",
+      _r41w.get("cause") == "no_upstream_branch" and "local-only" in (_r41w.get("error") or "")
+      and "ahead" not in _r41w, str(_r41w)[:200])
+check("反向对照: 分支名与上游一致时照常返回 ahead/behind(上一修复不误伤正常路径)",
+      not updates.dsh_check_update(_sh41).get("error"), "")
+
+# 41.3 tmp_pack 清理只删本次新增: 先放一个"别人的"tmp_pack, 触发超时清理, 它必须原地不动
+_fx41 = os.path.join(_tmp, "fx41")
+os.makedirs(os.path.join(_fx41, ".git", "objects", "pack"))
+_foreign41 = os.path.join(_fx41, ".git", "objects", "pack", "tmp_pack_foreign")
+io.open(_foreign41, "w", encoding="utf-8").write("keep")
+_fg41 = os.path.join(_tmp, "fg41"); os.makedirs(_fg41)
+_io41 = io.open(os.path.join(_fg41, "git"), "w", encoding="utf-8")
+_io41.write("#!/bin/sh\nsleep 6" + "0 &\nmkdir -p .git/objects/pack\n"
+            "echo partial > .git/objects/pack/tmp_pack_new41\nwait\n")
+_io41.close(); os.chmod(os.path.join(_fg41, "git"), 0o755)
+_fw41 = os.path.join(_tmp, "fw41"); os.makedirs(_fw41)
+_p41 = os.environ.get("PATH"); os.environ["PATH"] = _fg41 + os.pathsep + _p41
+try:
+    _t041 = time.time()
+    _rc41, _e41, _to41 = updates._git_fetch_budget(["fetch", "origin"], _fw41, 2)
+finally:
+    os.environ["PATH"] = _p41
+check("超时清理只删本次新增的 tmp_pack: 并发的另一个 git 正在写的半截包原地不动",
+      _to41 is True and os.path.exists(_foreign41)
+      and not os.path.exists(os.path.join(_fw41, ".git", "objects", "pack", "tmp_pack_new41")),
+      str((_to41, os.path.exists(_foreign41))))
+
+# 41.4 refs/mirrors 修剪(审查: 镜像 refspec 从不修剪, 上游删分支后陈旧 ref 会被当更新目标)。
+# 镜像回退本身是网络功能, 这里测语义: origin=本地裸仓库(直连必成), 手工塞一个上游已不存在的
+# refs/mirrors/stale41, 抓取后它必须被 --prune 清掉; 正常的 refs/remotes/origin/* 不受伤。
+_br41d = os.path.join(_tmp, "mirrorprune41")
+_sp24.run(["git", "clone", "-q", _up41, _br41d], capture_output=True)
+_first41 = _git24(_seed41, "rev-list", "--max-parents=0", "HEAD").stdout.strip()
+_git24(_br41d, "update-ref", "refs/mirrors/stale41", _first41)
+_rmf, _rme = updates._dsh_fetch(_br41d)
+check("抓取后陈旧的 refs/mirrors/stale41 被 --prune 清理(不再可能被当更新目标)",
+      not _rme and _rmf == "origin/%s"
+      and _git24(_br41d, "rev-parse", "--verify", "--quiet", "refs/mirrors/stale41").returncode != 0,
+      str((_rmf, _rme[:80])))
+check("反向对照: 正常的 refs/remotes/origin/* 不被修剪误伤",
+      _git24(_br41d, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/master").returncode == 0, "")
+
+# 41.5 远端地址协议白名单: ext::/ssh:: transport helper 被拒, 常见形态放行
+_norem41 = os.path.join(_tmp, "norem41")
+os.makedirs(_norem41)
+_io41 = io.open(os.path.join(_norem41, "a.txt"), "w", encoding="utf-8"); _io41.write("1\n"); _io41.close()
+_git24(_norem41, "init", "-q"); _git24(_norem41, "add", "a.txt"); _git24(_norem41, "commit", "-q", "-m", "c1")
+_ok41, _m41 = updates.dsh_set_upstream(_norem41, "ext::sh -c$IFS" + "id")
+_ok41b, _m41b = updates.dsh_set_upstream(_norem41, "ssh::[git@host]:repo")
+check("dsh_set_upstream 协议白名单: ext::/ssh:: 拒绝(下一次 fetch 会把它们当 shell 跑), 已有远端也不动",
+      _ok41 is False and _ok41b is False and "协议不受支持" in _m41
+      and _git24(_norem41, "remote").stdout.strip() == "", str((_ok41, _m41[:90])))
+_ok41c, _m41c = updates.dsh_set_upstream(_norem41, "git@github.com:o/r.git")
+check("反向对照: git@ 仍放行(登记成功)", _ok41c is True
+      and _git24(_norem41, "remote", "get-url", "origin").stdout.strip() == "git@github.com:o/r.git",
+      str((_ok41c, _m41c[:80])))
+_norem41b = os.path.join(_tmp, "norem41b")
+os.makedirs(_norem41b)
+_io41 = io.open(os.path.join(_norem41b, "a.txt"), "w", encoding="utf-8"); _io41.write("1\n"); _io41.close()
+_git24(_norem41b, "init", "-q"); _git24(_norem41b, "add", "a.txt"); _git24(_norem41b, "commit", "-q", "-m", "c1")
+_ok41d, _m41d = updates.dsh_set_upstream(_norem41b, _up41)
+check("反向对照: 本地路径(裸仓库)仍放行", _ok41d is True
+      and _git24(_norem41b, "remote", "get-url", "origin").stdout.strip() == _up41, str((_ok41d, _m41d[:80])))
+_src41 = io.open("updates.py", encoding="utf-8").read()
+check("白名单实现落在代码里: https/http/git@/ssh/file 五形态", '"https://"' in _src41 and '"git@"' in _src41
+      and '"ssh://"' in _src41 and '"file://"' in _src41, "")
+_js41 = io.open(os.path.join("webui", "app.js"), encoding="utf-8").read()
+check("前端: 浅克隆给'深化并拉取'对话框而非'已是最新'; no_upstream_branch 有出路",
+      "if (r.shallow) {" in _js41 and "深化并拉取" in _js41
+      and 'r.cause === "no_upstream_branch"' in _js41
+      and _js41.index("if (r.shallow) {") < _js41.index("if (r.snapshot) {"), "")
+check("修剪实现: _prune_stale_mirrors 按 refs/heads 对账删陈旧镜像 ref, fetch 后调用",
+      "_prune_stale_mirrors" in _src41 and "_prune_stale_mirrors(dsh_dir)" in _src41.split("def _dsh_fetch")[1], "")
+check("前端: 指上游成功后的复查把当前目录传入(checkUpdateDsh(dir)), 不再重读输入框(弹窗开着时用户可能改了框)",
+      "return checkUpdateDsh(dir);" in _js41, "")
 
 shutil.rmtree(_SELFTEST_HOME, ignore_errors=True)
 shutil.rmtree(_tmp, ignore_errors=True)

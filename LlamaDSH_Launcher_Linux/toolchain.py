@@ -569,10 +569,14 @@ def _pick(names, token):
     return None
 
 
-def pick_assets(assets, backend):
+def pick_assets(assets, backend, strict=False):
     """从 release 资产名里挑 (主包, cudart 包, 期望大小)。
 
     候选: 名含 -bin-ubuntu- 且 .tar.gz 结尾;排除 cudart/arm64/s390x;须含 x64。
+
+    strict=True: **只**要该后端的包, 找不到就回 main=None, 绝不回退到别的后端。
+    用于"目录里已经装了 X 后端"的更新(backend_source=detected): 装的是 ROCm, 上游这版
+    没有 ROCm 包时, 回退成 Vulkan 包去覆盖就等于把用户的 ROCm 安装换掉了 —— 宁可不更新。
     """
     names = []
     for a in assets:
@@ -594,8 +598,10 @@ def pick_assets(assets, backend):
     chosen = None
     if backend == "rocm":
         # ROCm 构建(RDNA3 上对 llama.cpp 通常快于 Vulkan);资产名带版本(rocm-10.0-x64),
-        # 匹配 token 用 "rocm-"。未找到回退 vulkan
-        chosen = _pick(cands, "rocm-") or _pick(cands, "vulkan-x64") or _pick_cpu(cands)
+        # 匹配 token 用 "rocm-"。非严格模式未找到回退 vulkan
+        chosen = _pick(cands, "rocm-")
+        if not chosen and not strict:
+            chosen = _pick(cands, "vulkan-x64") or _pick_cpu(cands)
     elif backend == "cuda":
         best, best_v = None, None
         for n in cands:
@@ -604,14 +610,19 @@ def pick_assets(assets, backend):
                 v = tuple(int(x) for x in m.group(1).split("."))
                 if best_v is None or v > best_v:
                     best, best_v = n, v
-        chosen = best or _pick(cands, "vulkan-x64") or _pick_cpu(cands)
+        chosen = best
+        if not chosen and not strict:
+            chosen = _pick(cands, "vulkan-x64") or _pick_cpu(cands)
         # cudart 配对在函数尾部统一算(那时 chosen 已定), 这里不再重复一份
     elif backend == "sycl":
-        chosen = (_pick(cands, "sycl-fp16-x64") or _pick(cands, "sycl-fp32-x64")
-                  or _pick(cands, "vulkan-x64") or _pick_cpu(cands))
+        chosen = _pick(cands, "sycl-fp16-x64") or _pick(cands, "sycl-fp32-x64")
+        if not chosen and not strict:
+            chosen = _pick(cands, "vulkan-x64") or _pick_cpu(cands)
     else:  # vulkan / AMD / 未知
-        chosen = (_pick(cands, "vulkan-x64") or _pick(cands, "rocm-") or _pick_cpu(cands))
-    if not chosen:
+        chosen = _pick(cands, "vulkan-x64")
+        if not chosen and not strict:
+            chosen = _pick(cands, "rocm-") or _pick_cpu(cands)
+    if not chosen and not strict:
         chosen = cands[0] if cands else None
     cudart_name = None
     if chosen:
@@ -638,7 +649,8 @@ def _pick_cpu(cands):
 
 # ------------------------------------------------------- release 查询 ----
 
-def fetch_latest_llama_release(repo=DEFAULT_REPO, backend=None, job_log=None, expected_prefix=None):
+def fetch_latest_llama_release(repo=DEFAULT_REPO, backend=None, job_log=None, expected_prefix=None,
+                               strict_backend=False):
     """返回 dict: tag/build/asset_name/asset_url/cudart_name/cudart_url/size/cudart_size/stable_version/fork_prefix
     失败抛异常(调用方提示网络)。expected_prefix: 血缘过滤(2026-11-29 prism 事故)——None/""=官方形态,
     "?"=任意 fork 前缀, 其余=精确前缀; 候选不符一律跳过, 宁可报无更新也不返回异源构建。
@@ -649,12 +661,15 @@ def fetch_latest_llama_release(repo=DEFAULT_REPO, backend=None, job_log=None, ex
     """
     begin_net_budget()               # 这一次查询的所有请求共享同一截止时间
     try:
-        return _fetch_release_in_budget(repo, backend or backend_preference(), job_log, expected_prefix)
+        return _fetch_release_in_budget(repo, backend or backend_preference(), job_log, expected_prefix,
+                                        strict_backend=strict_backend)
     finally:
         end_net_budget()
 
 
-def _fetch_release_in_budget(repo, backend, job_log, expected_prefix=None):
+def _fetch_release_in_budget(repo, backend, job_log, expected_prefix=None, strict_backend=False):
+    def _pickx(assets):
+        return pick_assets(assets, backend, strict=strict_backend)
     stable_version = ""
     try:
         latest = gh_api("/repos/%s/releases/latest" % repo)
@@ -670,7 +685,7 @@ def _fetch_release_in_budget(repo, backend, job_log, expected_prefix=None):
             build = parse_build_from_tag(build_tag)
             if build > 0 and prefix_ok(build_tag, expected_prefix):
                 rel = gh_api("/repos/%s/releases/tags/b%d" % (repo, build))
-                pick = pick_assets(rel.get("assets", []), backend)
+                pick = _pickx(rel.get("assets", []))
                 if pick["main"]:
                     info = _release_info(repo, rel, pick, stable_version)
                     info["fork_prefix"] = fork_prefix_of_tag(info.get("tag", "")) or ""
@@ -679,7 +694,7 @@ def _fetch_release_in_budget(repo, backend, job_log, expected_prefix=None):
             # 无 nightly-tag 的分支(PrismML 路径): latest 自身 tag 内嵌 build
             build = parse_build_from_tag(stable_version)
             if build > 0 and prefix_ok(stable_version, expected_prefix):
-                pick = pick_assets(assets, backend)
+                pick = _pickx(assets)
                 if pick["main"]:
                     info = _release_info(repo, latest, pick, stable_version)
                     info["fork_prefix"] = fork_prefix_of_tag(info.get("tag", "")) or ""
@@ -696,13 +711,16 @@ def _fetch_release_in_budget(repo, backend, job_log, expected_prefix=None):
         if not prefix_ok(tag, expected_prefix):
             continue
         build = int(m.group(1) or m.group(2))
-        pick = pick_assets(rel.get("assets", []), backend)
+        pick = _pickx(rel.get("assets", []))
         if pick["main"]:
             if job_log:
                 job_log("回退路径命中滚动构建: %s" % tag)
             info = _release_info(repo, rel, pick, stable_version or tag)
             info["fork_prefix"] = fork_prefix_of_tag(tag) or ""
             return info
+    if strict_backend:
+        raise IOError("上游 %s 这版没有 %s 的预编译包。目标目录里装的就是 %s 构建, 已禁止回退成"
+                      "别的后端的包去覆盖它(那等于换掉你的安装); 本次不更新。" % (repo, backend, backend))
     raise IOError("未在 %s 找到可用的 %s 资产(tag 前缀=%s; 网络或仓库无预编译包)"
                   % (repo, backend, expected_prefix if expected_prefix not in (None, "") else "官方/任意"))
 

@@ -2132,8 +2132,10 @@ async function restoreDshEnv() {
   else showNotice("恢复失败: " + (rr.result?.msg || rr.result?.error || ""), "error");
 }
 
-async function checkUpdateDsh() {
-  const dir = $("inDshDir").value.trim();
+async function checkUpdateDsh(dirArg) {
+  // dirArg: 「指向上游并检查」递归复查时把刚指过上游的目录传进来 —— 弹窗开着时用户可能改了
+  // 输入框, 重读会指向另一个目录(2026-12-06 审查)
+  const dir = String(dirArg || $("inDshDir").value || "").trim();
   // 首次检查要抓全量历史: 实测 54s(直连被黑洞 → 20s 守卫 → 镜像) ~ 4 分钟+(直连细水长流,
   // 服务端 120s 封顶后转镜像)。以前给 30s, 前端必然先弃单, 用户只看到"请求超时", 后台其实
   // 还在查 —— 预算与服务端同量级(120s 直连 + 最多 3 个镜像 × 120s), 按钮期间置忙防重复点。
@@ -2164,7 +2166,7 @@ async function _checkUpdateDshInner(dir) {
       const sr = await api("update/dsh_remote", { dir, url: r.upstream || "" });
       if (sr.error) { showNotice(sr.error, "error"); return; }
       logLine("[更新] " + sr.msg);
-      return checkUpdateDsh();
+      return checkUpdateDsh(dir);
     }
     if (r.hint) {
       await showModal({
@@ -2178,6 +2180,19 @@ async function _checkUpdateDshInner(dir) {
     return;
   }
   if (r.behind === 0) { logLine("[更新] DSH 已是最新(branch " + r.branch + ")"); return; }
+  if (r.shallow) {
+    logLine(`[更新] DSH 是浅克隆(branch ${r.branch}, behind ${r.behind}): 深化后拉取`);
+    const v = await showModal({
+      title: "DSH 更新(浅克隆)",
+      body: mEsc(`该目录是浅克隆(只抓了最近的历史), 与上游有共同历史, 可正常更新。\n\n将先 git fetch --deepen 补全历史再 pull --ff-only。\n继续?`),
+      buttons: [{ label: "取消", value: "no" }, { label: "深化并拉取", cls: "primary", value: "yes" }]
+    });
+    if (v !== "yes") return;
+    const rr = await api("update/do", { target: "dsh", dir }, 900000);
+    logLine("[更新] DSH 浅克隆深化拉取: " + (rr.msg || rr.ok));
+    showNotice(rr.msg || String(rr.ok), rr.ok ? "success" : "error");
+    return;
+  }
   if (r.snapshot) {
     // 单提交本地快照: 与上游无共同祖先, pull --ff-only 永远不成。更新=备份分支+对齐到上游
     const v = await showModal({
@@ -2192,7 +2207,8 @@ async function _checkUpdateDshInner(dir) {
     showNotice(rr.msg || String(rr.ok), rr.ok ? "success" : "error");
     return;
   }
-  if (r.ahead > 0) { showNotice(`本地有 ${r.ahead} 个未推送提交,不自动更新;请先处理本地改动。`, "warn"); return; }
+  if (r.ahead > 0 && !r.snapshot) { showNotice(`本地有 ${r.ahead} 个未推送提交,不自动更新;请先处理本地改动。`, "warn"); return; }
+  if (r.cause === "no_upstream_branch") { showNotice(r.error + "\n上游没有同名分支, 无法比对; 请在 DSH 目录手动处理分支。", "error", 25000); return; }
   const v = await showModal({
     title: "DSH 更新",
     body: mEsc(`branch ${r.branch}:落后 ${r.behind} 个提交。\n\n执行 git pull --ff-only?(升级后可能需要"🔨 重建 DSH")`),
