@@ -479,16 +479,28 @@ def api_dsh_rebuild(body):
     return {"ok": ok, "error": msg}
 
 
+_COMPAT_BODY_HINT = ("缺少 DSH 目录: 请求体须为 "
+                     "{\"profile\": {\"DshDir\": \"/path/to/deepseek-harness\"}}"
+                     " —— DshDir 要嵌在 profile 里, 不是顶层字段")
+
+
 def api_compat(body):
-    prof = body.get("profile") or {}
+    prof = body.get("profile") if isinstance(body.get("profile"), dict) else {}
+    dsh_dir = (prof.get("DshDir") or "").strip().strip('"')
+    if not dsh_dir:
+        # 修前: 空目录照跑 audit → 报「DSH 目录不存在: 」(冒号后空白), 用户看不出是
+        # body 形状错了(把 DshDir 放顶层)。前端对 r.error 有 showNotice 分支, 安全。
+        return {"error": _COMPAT_BODY_HINT}
     lines = []
-    report = compat.audit((prof.get("DshDir") or "").strip().strip('"'), lines.append)
+    report = compat.audit(dsh_dir, lines.append)
     return {"report": report, "log": lines}
 
 
 def api_compat_repair(body):
-    prof = body.get("profile") or {}
+    prof = body.get("profile") if isinstance(body.get("profile"), dict) else {}
     dsh_dir = (prof.get("DshDir") or "").strip().strip('"')
+    if not dsh_dir:
+        return {"error": _COMPAT_BODY_HINT}
     lines = []
     report = compat.audit(dsh_dir, lines.append)
     fixed = compat.repair(dsh_dir, report, lines.append)
@@ -1119,11 +1131,18 @@ def _open_external(url):
 
 
 def api_open_dsh(_):
-    """与 Windows 版 OpenDsh_Click 同语义: 由程序把 DSH 首页交系统默认浏览器。"""
-    url = "http://127.0.0.1:%d" % DSH_PORT
+    """与 Windows 版 OpenDsh_Click 同语义: 由程序把 DSH 首页交系统默认浏览器。
+
+    令牌墙(交接项4): 本会话由启动器 spawn 且 boot log 有令牌横幅时, 用带 `?token=` 的 URL
+    打开(越过登录墙); 接管/外部 DSH 或横幅未落盘则回退裸 URL。令牌只经 `_open_external`
+    服务端开浏览器, **不**进返回值/日志 —— 响应里的 url 给前端展示用, 带令牌会进 WebKit2
+    历史/缓存与 run.log, 等于把凭据摊给用户可粘贴的地方。"""
+    url, had_token = DSH.dsh_web_url()
     opened = _open_external(url)
-    HUB.log("[DSH] %s Web: %s" % ("已交系统浏览器打开" if opened else "打开失败", url))
-    return {"url": url, "opened": opened}
+    bare = "http://127.0.0.1:%d" % DSH_PORT
+    HUB.log("[DSH] %s Web: %s%s" % ("已交系统浏览器打开" if opened else "打开失败", bare,
+             "(已附启动令牌)" if had_token else ""))
+    return {"url": bare, "opened": opened, "token_appended": had_token}
 
 
 _SHUTDOWN_LATCH = threading.Lock()
@@ -1884,14 +1903,23 @@ def api_health(_):
     # 就绪自动开一次浏览器(启动命令带 --no-open, 由面板掌握这次打开; Windows TryAutoOpenWeb 同语义)。
     # v1.4.5 WebReadyProbe 门控: 进程在 ≠ host 就绪, HTTP 有应答(含 401)才开 ——
     # 提前弹出的只会是"无法访问"的标签页。20s 仍无应答则放弃并说明(不静默永挂)。
+    # 令牌墙(交接项4): 自动打开要带 dsh 的启动令牌, 否则新浏览器/清 cookie 的会话撞
+    # "连接到此 Host" 登录墙。令牌在 boot log 横幅里, 与 host 就绪几乎同时落盘; 万一探针
+    # 先就绪、横幅还没刷进文件, 就再等一轮(复用 _dsh_auto_open_tries 计数, 封顶≈25s),
+    # 实在取不到才回退裸 URL(与修前同, 不是倒退)。令牌只进 _open_external, 绝不进这行日志。
     global _dsh_auto_open_pending, _dsh_auto_open_tries
     if _dsh_auto_open_pending and DSH.status.startswith("running") and DSH.running:
         if _dsh_web_ready_probe() is True:
-            _dsh_auto_open_pending = False
-            _dsh_auto_open_tries = 0
-            url = "http://127.0.0.1:%d" % DSH_PORT
-            opened = _open_external(url)
-            HUB.log("[DSH] 就绪, %s系统浏览器: %s" % ("已打开" if opened else "尝试打开", url))
+            url, had_token = DSH.dsh_web_url()
+            if had_token or _dsh_auto_open_tries >= 4:
+                _dsh_auto_open_pending = False
+                _dsh_auto_open_tries = 0
+                opened = _open_external(url)
+                HUB.log("[DSH] 就绪, %s系统浏览器: http://127.0.0.1:%d%s"
+                        % ("已打开" if opened else "尝试打开", DSH_PORT,
+                           "(已附启动令牌, 免登录墙)" if had_token else ""))
+            else:
+                _dsh_auto_open_tries += 1   # host 就绪但令牌横幅未落盘: 等下一轮再解析
         else:
             _dsh_auto_open_tries += 1
             if _dsh_auto_open_tries >= 4:   # 5s×4 ≈ 20s

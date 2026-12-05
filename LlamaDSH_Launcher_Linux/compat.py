@@ -979,6 +979,52 @@ def _repair_preset_renames(report, log):
     return files_w, changed_total, failed_n
 
 
+def audit_preset_renames(dsh_dir, log=None):
+    """轻量改名审计(启动链专用): 只跑插件枚举 + 改名引用扫描, 不做 --dump-config/环境探针。
+
+    与全量 audit() 共用 _audit_preset_renames 同一份规则(报告处数=修复处数不分叉),
+    但省掉 dump-config 探针与 node/pnpm 版本探测 —— 启动链要的是"改名引用在不在",
+    不是全维体检。返回 (items, fixables): items 带 level(error=阻断级: preset 声明
+    仍写旧名, 该 preset 每次新建会话都被拒)。
+    """
+    log = log or (lambda _t: None)
+    items, fixables = [], []
+
+    def it(level, text):
+        items.append({"level": level, "text": text})
+        log("[兼容] %s%s" % ({"info": "·", "warn": "⚠", "error": "✗", "ok": "✓"}[level], text))
+
+    if not dsh_dir or not os.path.isdir(dsh_dir):
+        return items, fixables      # 启动链里目录无效不值得刷一条(调用方已把关)
+    try:
+        plugins = audit_plugins("web", dsh_dir)
+    except Exception as ex:
+        it("warn", "插件清单审计失败(%s: %s) —— 本次无法核对改名引用" % (type(ex).__name__, ex))
+        return items, fixables
+    try:
+        _audit_preset_renames(dsh_dir, plugins, it, fixables)
+    except Exception as ex:
+        it("warn", "改名引用审计失败(%s: %s) —— 本次无法核对改名引用" % (type(ex).__name__, ex))
+    return items, fixables
+
+
+def repair_preset_renames(dsh_dir, log=None):
+    """启动链专用: 审计 + 仅对**阻断级**(preset 声明仍写旧名)的改名引用做重放修复。
+
+    修复走与手动「检查/修复」完全相同的代码路径(_repair_preset_renames: 按文件聚合、
+    守恒校验、.bak-compat-* 备份、原子写)—— 守恒校验不过的文件整份回退不写盘。
+    非阻断(warn: 仅运行时代码里的旧行 id 比较)只报告不自动改: 那不影响新建会话,
+    改不改由用户决定。返回 (阻断处数, 实际写盘文件数)。
+    """
+    log = log or (lambda _t: None)
+    _items, fixables = audit_preset_renames(dsh_dir, log)
+    blocking = [f for f in fixables if f.get("preset")]
+    if not blocking:
+        return 0, 0
+    files_w, _chg, _fail = _repair_preset_renames({"fixables": blocking}, log)
+    return len(blocking), files_w
+
+
 def plugin_check(dsh_dir, log):
     """插件智能检测:遍历 ~/.dsh/profiles/web/node_modules 的插件,检查状态。"""
     items = []

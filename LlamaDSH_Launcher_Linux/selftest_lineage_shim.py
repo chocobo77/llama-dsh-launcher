@@ -101,8 +101,12 @@ _ns["_applog_top"] = _applog_top
 # 自检绝不真去 exec sudo(见 selftest.py 顶部同一条)
 os.environ.setdefault("LlamaDSH_NO_LINEAGE_RESET", "1")
 
+# §32 切片的结束标记必须是**下一节标题**(§33), 不能用文件末尾的清理语句:
+# 后者只在"§32 是最后一节"时才恰好等于 §32; 之后 §33+ 不断追加, 这一刀就把后面所有节
+# 都卷进切片, 而它们引用的 core/procman 等不在本 shim 的最小命名空间里 → NameError 让
+# 整段 exec 中断, §34 之后的断言全部静默不跑(假绿)。按标题切才与 _slice 的注释同口径。
 for _marker_pair in (("31. 血统自我重启一次封顶", "32. 启动顺序"),
-                     ("32. 启动顺序", "shutil.rmtree(_SELFTEST_HOME")):
+                     ("32. 启动顺序", "§33 改名引用重放")):
     _code = _slice(*_marker_pair)
     try:
         exec(compile(_code, os.path.join(HERE, "selftest.py#section"), "exec"), _ns)

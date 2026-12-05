@@ -44,11 +44,43 @@ def alive(pid):
         return False
     try:
         os.kill(int(pid), 0)
-        return True
+        alive_state = True
     except PermissionError:
         return True
     except OSError:
         return False
+    if alive_state:
+        # os.kill 对**僵尸进程**也返回成功(进程表项还在, 只等父进程 reap)。僵尸 = 已死:
+        # 端口/文件描述符早已释放, 不能算"还在运行"。不认僵尸的后果(真机 2026-12-05):
+        # 停止流程里 kill_process_tree 之后 alive() 恒真 → 走进 sudo 提权分支 →
+        # "属主不是本人且提权失败(sudo: interactive authentication is required)" 每次停止都报。
+        try:
+            with open("/proc/%d/stat" % int(pid), "rb") as f:
+                data = f.read()
+            rp = data.rfind(b")")       # comm 可能含空格/括号, 从最后一个 ')' 后取状态位
+            if rp >= 0 and data[rp + 2:rp + 3] == b"Z":
+                return False
+        except OSError:
+            pass                        # 读不到状态位时保持原判(宁可说在跑, 不谎报已停)
+    return True
+
+
+def owner_uid(pid):
+    """进程属主的**真实 uid**(/proc/<pid>/status 的 Uid 行第一列); 读不到返回 None。
+
+    停止流程据此把"属主不是本人"从猜测变成事实: 同 uid 的进程普通停止不可能杀不掉
+    (除非 D 状态), 那时该报的是"sudo 提权不可用", 而不是误导用户去 sudo kill。
+    """
+    try:
+        with open("/proc/%d/status" % int(pid), encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                if ln.startswith("Uid:"):
+                    parts = ln.split()
+                    if len(parts) >= 2:
+                        return int(parts[1])
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def child_pids(pid, max_depth=16):

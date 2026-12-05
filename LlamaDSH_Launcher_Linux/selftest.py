@@ -497,19 +497,38 @@ class _Hub2:
 hub2 = _Hub2()
 ctl = core.DshRunner(hub2, None)
 orig_run = core.subprocess.run
-core.subprocess.run = lambda *a, **k: _FakeR(1, b"sudo: a password is required\n")
-r1 = ctl._sudo_preflight()
+# sudo 预检结论按进程缓存(新语义): 每个场景必须用**新实例**, 否则上一场景的结论
+# 会挡住下一场景(共用实例时第二次起拿到的是第一次的缓存, 三个场景会串成一个)。
+def _preflight_with(stub):
+    c = core.DshRunner(_Hub2(), None)
+    core.subprocess.run = stub
+    try:
+        return c._sudo_preflight()
+    finally:
+        core.subprocess.run = orig_run
+
+r1 = _preflight_with(lambda *a, **k: _FakeR(1, b"sudo: a password is required\n"))
 check("sudo 需密码 → 预检点名并给 NOPASSWD 指引", bool(r1) and "NOPASSWD" in r1, str(r1))
-core.subprocess.run = lambda *a, **k: _FakeR(1, b'sudo: The "no new privileges" flag is set\n')
-r2 = ctl._sudo_preflight()
+r2 = _preflight_with(lambda *a, **k: _FakeR(1, b'sudo: The "no new privileges" flag is set\n'))
 check("NNP 位 → 预检点名 NoNewPrivs 并给重启指引", bool(r2) and "NoNewPrivs" in r2, str(r2))
-core.subprocess.run = lambda *a, **k: _FakeR(0)
-check("sudo -n 可无人值守 → 预检放行", ctl._sudo_preflight() is None)
-core.subprocess.run = orig_run
+check("sudo -n 可无人值守 → 预检放行",
+      _preflight_with(lambda *a, **k: _FakeR(0)) is None)
+_calls4 = []
+_c4 = core.DshRunner(_Hub2(), None)
+core.subprocess.run = lambda *a, **k: _calls4.append(1) or _FakeR(1, b"sudo: a password is required\n")
+try:
+    _p4a = _c4._sudo_preflight()
+    _p4b = _c4._sudo_preflight()
+finally:
+    core.subprocess.run = orig_run
+check("预检结论按进程缓存: 同实例只跑一次 sudo -n(修前每次启动都重跑并重报噪音)",
+      len(_calls4) == 1 and _p4a == _p4b and bool(_p4a), str((_calls4, _p4a, _p4b)))
 
 # 预检失败必须当场降级: 不能再拼 sudo, 也不能白等 30s 超时重试
 core.subprocess.run = lambda *a, **k: _FakeR(1, b'sudo: The "no new privileges" flag is set\n')
 spawned = {}
+hub2 = _Hub2()                      # 新 hub + 新实例: 预检缓存必须为空(否则拿到上一场景的放行结论)
+ctl = core.DshRunner(hub2, None)
 ctl._spawn = lambda argv, detached=True, cwd=None: spawned.setdefault("argv", argv) or True
 ctl._start_tailer = lambda: None
 orig_thread = core.threading.Thread
@@ -6284,6 +6303,384 @@ check("对照: --minimized(自启)时必须只驻托盘并进轻量化, 不开�
       str((_m43, _spawn43, _t43m.light)))
 check("自启桌面项仍带 --minimized(开机自启不该弹窗)",
       "--minimized" in io.open(os.path.join(APP, "install.sh"), encoding="utf-8").read(), "")
+
+# 44) 交接跟进(2026-12-05): 僵尸判死 / 属主诚实化 / sudo 预检缓存 / 启动链改名审计 / compat 错误文案
+# 44.1 alive() 必须把僵尸判死: os.kill(pid,0) 对僵尸返回成功(进程表项还在, 只等父进程 reap)。
+#      修前: 停止流程 kill_process_tree 之后 alive() 恒真 → 走进 sudo 提权分支 →
+#      "属主不是本人且提权失败(sudo: interactive authentication is required)" 每次停止都报,
+#      而进程其实早已死透(端口已释放、随后 start 成功)。
+_z44 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.2)"])
+time.sleep(0.6)          # 子进程已退出、父进程未 reap → 僵尸
+check("alive() 必须把僵尸判死(修前恒真 → 停止流程误报属主/提权失败)",
+      procman.alive(_z44.pid) is False, str(_z44.poll()))
+_z44.wait()
+_alive44 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+try:
+    check("对照: 活进程仍判活(僵尸判死不得做成一律判死)",
+          procman.alive(_alive44.pid) is True, str(_alive44.poll()))
+finally:
+    _alive44.kill()
+    _alive44.wait()
+# 44.2 owner_uid: 停止文案把"属主不是本人"从猜测变成事实
+_dead44 = procman.owner_uid(_alive44.pid)   # _alive44 已在 §44.1 末尾 kill+wait, /proc 条目已没了
+check("owner_uid 对已回收的真实死 pid 给 None(区别于 999999999 那种从未存在的)",
+      _dead44 is None, str(_dead44))
+_o44 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+try:
+    check("owner_uid 对活进程返回本人 uid(同 uid 停止失败时该报 sudo 不可用, 不是属主问题)",
+          procman.owner_uid(_o44.pid) == os.getuid(), str(procman.owner_uid(_o44.pid)))
+    check("owner_uid 对不存在的 pid 给 None(读不到不说谎)",
+          procman.owner_uid(999999999) is None, str(procman.owner_uid(999999999)))
+finally:
+    _o44.kill()
+    _o44.wait()
+# 44.3 停止文案: 属主是本人 + sudo 失败 → 不得再喊"属主不是本人"
+_dr44s = core.DshRunner(core.LogHub(), {"defs": []})
+_seen44 = []
+_dr44s.hub.log = lambda t, *a, **k: _seen44.append(t)
+_dr44s._stop_tailer = lambda: None
+_dr44s.tracker = type("T44", (), {"pid": 424242, "poll": lambda s: None})()
+_real44s = (procman.alive, procman.owner_uid, procman.which, procman.kill_process_tree,
+            core.subprocess.run, core.state.clear_state_for)
+procman.alive = lambda p: True                     # "杀不掉"的替身(僵尸误报的同形现场)
+procman.owner_uid = lambda p: os.getuid()          # 属主是本人
+procman.which = lambda n: "/usr/bin/sudo" if n == "sudo" else None
+procman.kill_process_tree = lambda p, timeout=3.0: False
+core.subprocess.run = lambda *a, **k: _FakeR(1, b"sudo: interactive authentication is required\n")
+core.state.clear_state_for = lambda *a, **k: None
+try:
+    _dr44s.stop()
+finally:
+    (procman.alive, procman.owner_uid, procman.which, procman.kill_process_tree,
+     core.subprocess.run, core.state.clear_state_for) = _real44s
+check("停止文案: 属主是本人时不得再喊「属主不是本人」(修前每次停止都误报+误导去 sudo kill)",
+      any("属主是本人" in t for t in _seen44) and not any("属主不是本人" in t for t in _seen44),
+      str(_seen44[-3:]))
+# 44.4 启动链改名审计: hermetic 夹具(DSH_HOME 指临时目录, 不碰真 ~/.dsh)
+_rn_home44 = os.path.join(_tmp, "rn_home44")
+_rn_dsh44 = os.path.join(_tmp, "rn_dsh44")
+_prof44 = os.path.join(_rn_home44, "profiles", "web")
+_plug44 = os.path.join(_prof44, "node_modules", "@fake", "plug-x")
+os.makedirs(os.path.join(_rn_dsh44, "packages", "dsh-tool-registry-ptc"))   # 新包已 shipped
+os.makedirs(_plug44)
+for _p44, _doc44 in (
+        (os.path.join(_rn_dsh44, "package.json"), {"name": "@deepseek-ai/dsh", "version": "0.0.0"}),
+        (os.path.join(_rn_dsh44, "packages", "dsh-tool-registry-ptc", "package.json"),
+         {"name": "@deepseek-ai/dsh-tool-registry-ptc", "version": "1.0.0"}),
+        (os.path.join(_prof44, "package.json"),
+         {"name": "profile-web", "version": "1.0.0", "dependencies": {"@fake/plug-x": "file:./plug-x"}}),
+        (os.path.join(_plug44, "package.json"), {"name": "@fake/plug-x", "version": "1.0.0"})):
+    with open(_p44, "w", encoding="utf-8") as fh:
+        json.dump(_doc44, fh)
+_yml44 = os.path.join(_plug44, "agent.cordis.yml")
+_YML44_OLD = "- id: tool-executor-ptc\n  enabled: true\n"
+with open(_yml44, "w", encoding="utf-8") as fh:
+    fh.write(_YML44_OLD)
+# 隔离必须直接改 compat.profile_dir/dsh_home, 不能只设 DSH_HOME 环境变量:
+# 本文件插件段(≈998 行)把这两个函数 monkeypatch 到旧夹具且**从未恢复真实函数**
+# (§25/26/27 的"恢复"只是恢复回那个补丁), audit_plugins/_audit_preset_renames
+# 走的都是被补丁的 profile_dir() —— 设 DSH_HOME 会被完全绕过, 夹具永远枚举不到。
+# 与 §25/26 同法: 指向本节夹具, finally 恢复原值(含泄漏的补丁, 不影响后续段)。
+_real_pd44, _real_dh44 = _compat.profile_dir, _compat.dsh_home
+_compat.profile_dir = lambda p="web": os.path.join(_rn_home44, "profiles", p)
+_compat.dsh_home = lambda: _rn_home44
+try:
+    _items44, _fix44 = _compat.audit_preset_renames(_rn_dsh44, lambda _t: None)
+    check("启动链改名审计: 旧包已死+新包已在 → preset 声明必须报阻断级 error",
+          any(x["level"] == "error" and "tool-executor-ptc" in x["text"] for x in _items44)
+          and any(f["kind"] == "plugin_rename" and f.get("preset") for f in _fix44),
+          str((_items44, _fix44))[:300])
+    # 闸门反向对照: 旧包还活着(没被上游删)时, 旧引用本来就是对的, 不得报/不得改
+    os.makedirs(os.path.join(_rn_dsh44, "node_modules", "@deepseek-ai", "dsh-tool-executor-ptc"))
+    try:
+        _items44b, _fix44b = _compat.audit_preset_renames(_rn_dsh44, lambda _t: None)
+    finally:
+        shutil.rmtree(os.path.join(_rn_dsh44, "node_modules", "@deepseek-ai"))
+    check("对照: 旧包仍活着时不得报改名引用(闸门防误改, 老 DSH 上旧引用是对的)",
+          not _fix44b and not any("tool-executor-ptc" in x["text"] for x in _items44b),
+          str((_items44b, _fix44b))[:200])
+    _n44, _w44 = _compat.repair_preset_renames(_rn_dsh44, lambda _t: None)
+    _txt44 = io.open(_yml44, encoding="utf-8").read()
+    _baks44 = [f for f in os.listdir(_plug44) if ".bak-compat-" in f]
+    check("启动链改名修复: preset 声明必须真重放(旧名消失/新名在场)且留备份",
+          _n44 >= 1 and _w44 == 1 and "tool-executor-ptc" not in _txt44
+          and "tool-registry-ptc" in _txt44 and _baks44, str((_n44, _w44, _txt44, _baks44)))
+    _items44c, _fix44c = _compat.audit_preset_renames(_rn_dsh44, lambda _t: None)
+    check("对照: 重放后审计必须归零(幂等, 不会每次启动都重复改写)",
+          not _fix44c, str(_fix44c)[:200])
+finally:
+    _compat.profile_dir, _compat.dsh_home = _real_pd44, _real_dh44
+# 44.5 启动链挂接: _audit_renames_async 真把目录交给 compat, 跑完复位 pending, pending 期去重
+_dr44 = core.DshRunner(core.LogHub(), {"defs": []})
+_calls44 = []
+_real_rpr44 = _compat.repair_preset_renames
+_compat.repair_preset_renames = lambda d, log=None: _calls44.append(d) or (0, 0)
+try:
+    _dr44._audit_renames_async("")                       # 空目录: 不得起线程
+    _pending_empty44 = _dr44._rename_audit_pending
+    _dr44._audit_renames_async(_rn_dsh44)
+    for _ in range(100):
+        if _calls44 and not _dr44._rename_audit_pending:
+            break
+        time.sleep(0.05)
+    _reset44 = _dr44._rename_audit_pending is False      # 跑完必须复位
+    _dr44._rename_audit_pending = True                   # 钉住 pending: 再调不得重复扫
+    _dr44._audit_renames_async(_rn_dsh44)
+    time.sleep(0.3)
+    _dedup44 = _dr44._rename_audit_pending is True       # 去重路径不得把别人的 pending 复位
+finally:
+    _compat.repair_preset_renames = _real_rpr44
+check("启动链挂接: 异步审计真跑、空目录不起线程、跑完复位 pending(连点启动不重复扫)",
+      _pending_empty44 is False and _calls44 == [_rn_dsh44] and _reset44 and _dedup44,
+      str((_pending_empty44, _calls44, _reset44, _dedup44)))
+# 44.6 compat 端点缺 DshDir: 错误文案必须带正确 body 形状(修前报「DSH 目录不存在: 」空白)
+_r44a = main.api_compat({"profile": {"DshDir": ""}})
+_r44b = main.api_compat_repair({})
+_r44c = main.api_compat({"DshDir": "/x"})        # 顶层 DshDir(用户真这么传过)
+check("compat 端点缺 DshDir 必须给带 body 形状的明确错误(修前空白目录名, 看不出是形状错)",
+      all(r.get("error") and "profile" in r["error"] and "DshDir" in r["error"]
+          for r in (_r44a, _r44b, _r44c)), str((_r44a, _r44b, _r44c))[:300])
+
+# 45) DSH web 启动令牌墙(交接项4): 自动打开要带 boot log 横幅里的 ?token=, 否则新浏览器/
+#     清 cookie 的会话撞"连接到此 Host"登录墙; 令牌只进服务端开浏览器, 绝不进 run.log/前端。
+# 45.1 横幅解析(真函数, 临时文件)
+_blog45 = os.path.join(_tmp, "boot45.log")
+with open(_blog45, "w", encoding="utf-8") as fh:
+    fh.write("[remote-bridge] ingress gate listening on 127.0.0.1:41289\n")
+    fh.write("dsh web: http://127.0.0.1:3080/?token=AAAAbbbbccccdddd1234\n")
+    fh.write("[llm-deepseek-account] model listing loaded 2 model(s)\n")
+check("boot log 横幅解析: 取到带 token 的 URL",
+      core.parse_dsh_boot_web_url(_blog45) == "http://127.0.0.1:3080/?token=AAAAbbbbccccdddd1234",
+      str(core.parse_dsh_boot_web_url(_blog45)))
+with open(_blog45, "w", encoding="utf-8") as fh:   # 自主重启(fd 继承)会再写一条新令牌
+    fh.write("dsh web: http://127.0.0.1:3080/?token=OLDOLDOLD\n")
+    fh.write("dsh web: http://127.0.0.1:3080/?token=NEWNEWNEW\n")
+check("boot log 多横幅: 取最后一条(重启后新令牌才属于当前进程)",
+      (core.parse_dsh_boot_web_url(_blog45) or "").endswith("token=NEWNEWNEW"),
+      str(core.parse_dsh_boot_web_url(_blog45)))
+with open(_blog45, "w", encoding="utf-8") as fh:
+    fh.write("dsh web: http://127.0.0.1:3080/\n")
+check("对照: 横幅不带 token → None(调用方据此回退裸 URL, 不硬塞)",
+      core.parse_dsh_boot_web_url(_blog45) is None, str(core.parse_dsh_boot_web_url(_blog45)))
+with open(_blog45, "w", encoding="utf-8") as fh:
+    fh.write("[llm] loaded\n[task-board] board.v1 served\n")
+check("对照: 无横幅 → None", core.parse_dsh_boot_web_url(_blog45) is None)
+check("对照: boot log 不存在 → None(不抛, 启动链/打开路径都不能因读不到日志崩)",
+      core.parse_dsh_boot_web_url(os.path.join(_tmp, "no_such_boot45.log")) is None)
+
+# 45.2 dsh_web_url 闸门(owns 决定取不取令牌)
+_dr45 = core.DshRunner(core.LogHub(), {"defs": []})
+_real_parse45 = core.parse_dsh_boot_web_url
+core.parse_dsh_boot_web_url = lambda *a, **k: "http://127.0.0.1:3080/?token=TOK45"
+try:
+    _dr45._boot_log_owns = False
+    _u45a, _t45a = _dr45.dsh_web_url()
+    check("dsh_web_url: owns=False(接管/外部 DSH)→ 裸 URL 不取令牌(boot log 里是上一次的旧令牌)",
+          _u45a == "http://127.0.0.1:3080" and _t45a is False, str((_u45a, _t45a)))
+    _dr45._boot_log_owns = True
+    _u45b, _t45b = _dr45.dsh_web_url()
+    check("dsh_web_url: owns=True 且有令牌横幅 → 带 token URL",
+          _u45b.endswith("token=TOK45") and _t45b is True, str((_u45b, _t45b)))
+    core.parse_dsh_boot_web_url = lambda *a, **k: None
+    _u45c, _t45c = _dr45.dsh_web_url()
+    check("dsh_web_url: owns=True 但横幅未落盘 → 回退裸 URL(不谎称有令牌)",
+          _u45c == "http://127.0.0.1:3080" and _t45c is False, str((_u45c, _t45c)))
+finally:
+    core.parse_dsh_boot_web_url = _real_parse45
+
+# 45.3 闸门标志生命周期: _spawn 置真 / attach 置假 / stop 置假
+_dr45b = core.DshRunner(core.LogHub(), {"defs": []})
+_real_boot45, _real_popen45 = core.DSH_BOOT_LOG, core.subprocess.Popen
+_blog45b = os.path.join(_tmp, "boot45b.log")
+core.DSH_BOOT_LOG, core.subprocess.Popen = _blog45b, lambda *a, **k: types.SimpleNamespace(pid=424242)
+try:
+    _dr45b._boot_log_owns = False
+    _ok45 = _dr45b._spawn(["node", "apps/cli/lib/bin.js"], detached=False)
+    check("_spawn 成功 → _boot_log_owns=True(这个 DSH 的横幅会写进本文件, 令牌可取)",
+          _ok45 is True and _dr45b._boot_log_owns is True, str((_ok45, _dr45b._boot_log_owns)))
+finally:
+    core.DSH_BOOT_LOG, core.subprocess.Popen = _real_boot45, _real_popen45
+_dr45c = core.DshRunner(core.LogHub(), {"defs": []})
+_real_pt45, _real_ens45 = procman.ProcessTracker, _dr45c._ensure_tailer_alive
+procman.ProcessTracker = lambda pid: types.SimpleNamespace(pid=pid)
+_dr45c._ensure_tailer_alive = lambda: None
+try:
+    _dr45c._boot_log_owns = True             # 预置真: attach 必须置假(外部进程不写本 boot log)
+    _dr45c.attach(424242, "[test] 接管外部 DSH", save_state=False)
+    check("attach(接管外部 DSH)→ _boot_log_owns=False(不拿上次会话残留的旧令牌)",
+          _dr45c._boot_log_owns is False and _dr45c.status == "running",
+          str((_dr45c._boot_log_owns, _dr45c.status)))
+finally:
+    procman.ProcessTracker, _dr45c._ensure_tailer_alive = _real_pt45, _real_ens45
+_dr45d = core.DshRunner(core.LogHub(), {"defs": []})   # tracker/proc 均 None → stop 不杀任何东西
+_dr45d._boot_log_owns = True
+check("stop → _boot_log_owns=False(进程要没了, 别再拿这条横幅的令牌开浏览器)",
+      _dr45d.stop() == "stopped" and _dr45d._boot_log_owns is False,
+      str((_dr45d.status, _dr45d._boot_log_owns)))
+
+# 45.4 api_open_dsh: 浏览器收到带令牌 URL; 响应只给裸 URL; 令牌不进响应/日志
+_tok45 = "http://127.0.0.1:3080/?token=SECRET45TOKEN"
+_captured45, _hublogs45 = [], []
+_real_open45, _real_log45, _real_dsh45 = main._open_external, main.HUB.log, main.DSH
+_dr45e = core.DshRunner(core.LogHub(), {"defs": []})
+_dr45e._boot_log_owns = True
+core.parse_dsh_boot_web_url = lambda *a, **k: _tok45
+main._open_external = lambda u: (_captured45.append(u), True)[1]
+main.HUB.log = lambda *a, **k: _hublogs45.append(" ".join(str(x) for x in a))
+main.DSH = _dr45e
+try:
+    _resp45 = main.api_open_dsh({})
+    check("api_open_dsh: 启动器 spawn 的 DSH → 系统浏览器收到带令牌 URL(越过登录墙)",
+          bool(_captured45) and _captured45[-1] == _tok45, str(_captured45))
+    check("api_open_dsh: 响应只给裸 URL + token_appended, 令牌不进前端(WebKit2 历史/缓存)",
+          _resp45.get("url") == "http://127.0.0.1:3080" and _resp45.get("token_appended") is True
+          and "SECRET45TOKEN" not in json.dumps(_resp45), str(_resp45))
+    check("api_open_dsh: 令牌绝不写进 run.log(用户常把日志粘进工单/聊天 = 泄凭据)",
+          not any("SECRET45TOKEN" in t for t in _hublogs45), str(_hublogs45))
+    # 对照: 接管/外部 DSH(owns=False)→ 裸 URL, token_appended=False
+    _dr45e._boot_log_owns = False
+    _captured45.clear()
+    _resp45b = main.api_open_dsh({})
+    check("对照: 接管/外部 DSH → 打开裸 URL 且 token_appended=False(不拿旧令牌)",
+          _captured45[-1] == "http://127.0.0.1:3080" and _resp45b.get("token_appended") is False,
+          str((_captured45, _resp45b)))
+finally:
+    core.parse_dsh_boot_web_url = _real_parse45
+    main._open_external, main.HUB.log, main.DSH = _real_open45, _real_log45, _real_dsh45
+
+# 45.5 api_health 就绪自动打开: 同样带令牌, 且令牌不进日志; 消费 pending
+_captured45h, _hublogs45h = [], []
+_real_open45h, _real_log45h, _real_dsh45h = main._open_external, main.HUB.log, main.DSH
+_real_probe45h, _real_tkd45h, _real_tkl45h = (main._dsh_web_ready_probe,
+                                              main._live_takeover_dsh, main._live_takeover_llama)
+_real_llama_st45h = main.LLAMA.status
+_dr45f = core.DshRunner(core.LogHub(), {"defs": []})
+_dr45f.status = "running"
+_dr45f.tracker = types.SimpleNamespace(pid=424242, poll=lambda: None)   # running=True
+_dr45f._boot_log_owns = True
+core.parse_dsh_boot_web_url = lambda *a, **k: _tok45
+main._open_external = lambda u: (_captured45h.append(u), True)[1]
+main.HUB.log = lambda *a, **k: _hublogs45h.append(" ".join(str(x) for x in a))
+main._dsh_web_ready_probe = lambda *a, **k: True
+main._live_takeover_dsh = lambda *a, **k: None
+main._live_takeover_llama = lambda *a, **k: None
+main.DSH, main.LLAMA.status = _dr45f, "stopped"
+_real_auto45h = (main._dsh_auto_open_pending, main._dsh_auto_open_tries)
+main._dsh_auto_open_pending, main._dsh_auto_open_tries = True, 0
+try:
+    main.api_health({})
+    check("api_health 就绪自动打开: 系统浏览器收到带令牌 URL(新浏览器不再撞登录墙)",
+          bool(_captured45h) and _captured45h[-1] == _tok45, str(_captured45h))
+    check("api_health 自动打开: 令牌不进 run.log, 且 pending 被消费(只开一次)",
+          not any("SECRET45TOKEN" in t for t in _hublogs45h)
+          and main._dsh_auto_open_pending is False, str((_hublogs45h, main._dsh_auto_open_pending)))
+finally:
+    core.parse_dsh_boot_web_url = _real_parse45
+    (main._open_external, main.HUB.log, main.DSH, main.LLAMA.status) = \
+        (_real_open45h, _real_log45h, _real_dsh45h, _real_llama_st45h)
+    (main._dsh_web_ready_probe, main._live_takeover_dsh, main._live_takeover_llama) = \
+        (_real_probe45h, _real_tkd45h, _real_tkl45h)
+    main._dsh_auto_open_pending, main._dsh_auto_open_tries = _real_auto45h
+
+# 45.6 反向按块读(review 修): 横幅深埋大日志/正跨块边界都不能丢(整份 read 改按块扫, 语义不变)
+_tail45 = os.path.join(_tmp, "boot45_tail.log")
+with open(_tail45, "wb") as fh:
+    fh.write(b"dsh web: http://127.0.0.1:3080/?token=TAIL45FOUND\n")
+    fh.write(b"[chatter] " + b"x" * 300000 + b"\n")   # 横幅被 300KB 噪音压在后面: 反向扫需跨块回溯
+check("反向块读: 横幅深埋 300KB 噪音之前仍取到(且不误取噪音)",
+      core.parse_dsh_boot_web_url(_tail45) == "http://127.0.0.1:3080/?token=TAIL45FOUND",
+      str(core.parse_dsh_boot_web_url(_tail45))[:120])
+with open(_tail45, "wb") as fh:
+    fh.write(b"[chatter] " + b"z" * 300000 + b"\n")
+check("对照: 大日志无横幅 → None(扫到底不抛、不把噪音当横幅)",
+      core.parse_dsh_boot_web_url(_tail45) is None)
+_real_tc45, _real_to45 = core._TAIL_CHUNK, core._TAIL_OVERLAP
+core._TAIL_CHUNK, core._TAIL_OVERLAP = 16, 64    # 缩小窗口: 让横幅必然落在块边界上
+try:
+    with open(_tail45, "wb") as fh:
+        fh.write(b"abc\n" + b"y" * 40 + b"dsh web: http://127.0.0.1:3080/?token=STRADDLE45\n")
+    check("反向块读: 横幅正跨块边界靠重叠拼接不被截断(小窗口对照)",
+          core.parse_dsh_boot_web_url(_tail45) == "http://127.0.0.1:3080/?token=STRADDLE45",
+          str(core.parse_dsh_boot_web_url(_tail45))[:120])
+finally:
+    core._TAIL_CHUNK, core._TAIL_OVERLAP = _real_tc45, _real_to45
+
+# 46. 尾随循环崩溃回归: pos = f.tell() 必须在 with 块内。真机 service.out 曾出现
+#     "Thread-268 (_tail_loop) ValueError: I/O operation on closed file"(旧版遗迹):
+#     关闭的文件上 tell() 抛 ValueError, 循环只接 OSError → 首次读到内容尾随线程即死,
+#     [dsh]/[llama] 日志静默断流。以下断言跑真线程 + 真文件, 不是源码字符串对照。
+_blog46 = os.path.join(_tmp, "boot46.log")
+open(_blog46, "wb").close()
+_got46 = []
+
+
+class _Hub46:
+    def log(self, m, *a):
+        _got46.append(m)
+
+    def error_ex(self, *a):
+        _got46.append("ERR " + str(a))
+
+
+_real_bl46 = core.DSH_BOOT_LOG
+core.DSH_BOOT_LOG = _blog46
+try:
+    r46 = core.DshRunner(_Hub46(), None)
+    r46._start_tailer(False)
+    time.sleep(0.9)                       # 至少两个循环周期(0.4s/次), 确保已挂起等待
+    with open(_blog46, "a", encoding="utf-8") as fh:
+        fh.write("first46\n")
+    time.sleep(1.3)
+    check("dsh 尾随: 内容读取后线程仍存活(pos=f.tell() 在 with 内, 不抛 ValueError)",
+          r46._tail_thread is not None and r46._tail_thread.is_alive(),
+          "尾随线程已死: _tail_loop 内容读取时抛了异常(service.out ValueError 回归)")
+    check("dsh 尾随: 首条内容行送达 hub",
+          any("first46" in m for m in _got46), str(_got46)[:200])
+    with open(_blog46, "a", encoding="utf-8") as fh:
+        fh.write("second46\n")
+    time.sleep(1.3)
+    check("dsh 尾随: pos 正确推进——第二批读到、首批不重读",
+          sum(1 for m in _got46 if "first46" in m) == 1
+          and any("second46" in m for m in _got46), str(_got46)[:200])
+    r46._stop_tailer()
+    r46._tail_thread.join(timeout=2)
+finally:
+    core.DSH_BOOT_LOG = _real_bl46
+
+_llama46 = os.path.join(_tmp, "llama46.log")
+open(_llama46, "wb").close()
+_fed46 = []
+
+
+class _Hub46L:
+    def log(self, m, *a):
+        pass
+
+    def error_ex(self, *a):
+        pass
+
+
+r46l = core.LlamaRunner(_Hub46L(), {"defs": []})
+r46l.api = types.SimpleNamespace(feed_log_line=lambda s: _fed46.append(s))
+r46l.start_file_tail(_llama46)
+try:
+    time.sleep(0.9)
+    with open(_llama46, "a", encoding="utf-8") as fh:
+        fh.write("warm46\n")
+    time.sleep(1.3)
+    check("llama 尾随: 内容读取后线程仍存活(_file_tail_loop 同修)",
+          r46l._file_tail_thread is not None and r46l._file_tail_thread.is_alive(),
+          "尾随线程已死: _file_tail_loop 内容读取时抛了异常")
+    check("llama 尾随: 行送达 feed_log_line(面板日志通路没断)",
+          any("warm46" in s for s in _fed46), str(_fed46)[:200])
+    with open(_llama46, "a", encoding="utf-8") as fh:
+        fh.write("more46\n")
+    time.sleep(1.3)
+    check("llama 尾随: pos 正确推进——第二批读到、首批不重读",
+          sum(1 for s in _fed46 if "warm46" in s) == 1
+          and any("more46" in s for s in _fed46), str(_fed46)[:200])
+finally:
+    r46l._stop_file_tail()
 
 shutil.rmtree(_SELFTEST_HOME, ignore_errors=True)
 shutil.rmtree(_tmp, ignore_errors=True)

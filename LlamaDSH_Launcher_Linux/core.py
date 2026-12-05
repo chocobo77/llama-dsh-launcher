@@ -84,6 +84,44 @@ TOOLS_DIR = os.path.join(os.path.expanduser("~"), ".dsh_launcher_tools")
 DSH_PORT = 3080
 GIB = 1073741824.0
 
+# DSH web 的启动令牌横幅: `dsh web: http://127.0.0.1:3080/?token=<43 字符>`。
+# 令牌是 per-process 随机值、只存内存, 唯一落盘处就是这行横幅 —— 而它只进启动器重定向
+# 的 boot log(_spawn 把 DSH 的 stdout 接到这里)。dsh 原生支持 `GET /?token=…` → 303 +
+# Set-Cookie, 所以把这行 URL 拿去开浏览器就能越过"连接到此 Host"登录墙(新浏览器/清 cookie
+# 的会话尤其需要)。这是 dsh 自己的凭据投递方式, 不是绕过它的信任栅栏(api-request-trust
+# 从不据请求来源建立身份); 令牌只用于本机回环打开, 且绝不写进 run.log/前端(见 dsh_web_url)。
+_DSH_WEB_BANNER_RE = re.compile(rb"dsh web:\s*(https?://\S+)")
+_TAIL_CHUNK = 65536      # 反向按块读: 每块字节数
+_TAIL_OVERLAP = 4096     # 相邻块重叠字节(横幅行长远小于它, 拼接后跨块不会被截断)
+
+
+def parse_dsh_boot_web_url(path=DSH_BOOT_LOG):
+    """从 boot log **尾部反向**取最后一条 `dsh web: <带 token 的 URL>`; 取不到(或横幅不带
+    token)返回 None。取最后一条: DSH 自主重启(fd 被新进程继承时)会再写一条新令牌横幅,
+    末尾那条才属于当前进程; 只认带 token= 的, 裸横幅不算(调用方据此回退)。
+    按块从尾往前扫、命中即停: boot log 是 DSH stdout 的重定向目标, 长跑会话可达几十 MB,
+    整份 read 进内存只为一条 ~100 字节的横幅不划算; 反向扫全程只驻一块。"""
+    url = None
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            pos = f.tell()
+            front = b""          # 紧邻当前块之后的前 _TAIL_OVERLAP 字节(跨块横幅靠它拼接)
+            while pos > 0 and url is None:
+                step = min(_TAIL_CHUNK, pos)
+                pos -= step
+                f.seek(pos)
+                data = f.read(step) + front
+                for m in _DSH_WEB_BANNER_RE.finditer(data):
+                    url = m.group(1)   # 从尾扫起: 首个命中块里的最后一条 = 全文最新横幅
+                front = data[:_TAIL_OVERLAP]
+    except OSError:
+        return None
+    if not url:
+        return None
+    url = url.decode("utf-8", "replace")
+    return url if "token=" in url else None
+
 
 def is_dsh_noise(content):
     """DSH 日志噪音判定(4f2ccf5 同语义)。
@@ -545,7 +583,7 @@ class LlamaRunner:
                     with open(path, "r", encoding="utf-8", errors="replace") as f:
                         f.seek(pos)
                         chunk = f.read()
-                    pos = f.tell()
+                        pos = f.tell()   # 必须在 with 内: 关闭后 tell() 抛 ValueError, except OSError 接不住, 首次内容读取就把尾随线程打死
                     for ln in chunk.splitlines():
                         if ln.strip():
                             self.hub.log("[llama] " + ln)
@@ -626,6 +664,18 @@ class DshRunner:
         # 活体接管(12-03 同语义): 收尾抑制窗 45s / 启动抑制窗 15s, api_health 的
         # retake/adopt 决策在窗口内一律不接 —— 否则停止流程和接管分支抢跑。
         self.takeover_suppress_until = 0.0
+        # sudo 预检结论按进程缓存(真机 2026-12-05: 无 TTY 后台服务里 sudo -n 必失败,
+        # 每次启动都重复"管理员模式不可用"噪音; 结论不会自己变, 要换请重启启动器)
+        self._sudo_preflight_done = False
+        self._sudo_preflight_cache = None
+        self._sudo_warned = False
+        # 启动链改名审计: 同一时刻只跑一份(重试/连点启动不重复扫插件目录)
+        self._rename_audit_pending = False
+        # boot log 里的令牌横幅是否属于**当前**进程: 只有启动器自己 _spawn 出来的 DSH 才会
+        # 把横幅写进 DSH_BOOT_LOG。接管/收编的外部 DSH 不写这个文件, 里面残留的是上一次
+        # 启动会话的旧令牌 —— 拿它开浏览器只会撞同一堵墙, 还更迷惑。此标志是 dsh_web_url
+        # 取不取令牌的闸门(_spawn 置真, attach/stop 置假)。
+        self._boot_log_owns = False
 
     def dsh_dir_of(self, profile):
         """DSH 目录: 面板字段优先; 没填时按更新器同一套**已知位置**找(60s 缓存)。
@@ -655,6 +705,19 @@ class DshRunner:
         if self.tracker is not None:
             return self.tracker.poll() is None
         return self.proc is not None and self.proc.poll() is None
+
+    def dsh_web_url(self):
+        """(url, had_token): 交给系统浏览器打开的 DSH web 地址。
+
+        本会话由启动器 spawn、且 boot log 里取到了带令牌的横幅 → 返回带 `?token=` 的 URL
+        (dsh 原生 `GET /?token=…` → 303+cookie, 越过"连接到此 Host"登录墙); 否则回退裸 URL。
+        令牌**只**经此函数流向 `_open_external`(服务端开浏览器), 绝不进 run.log / API 响应 /
+        前端 —— 那三处都会把令牌摊给用户可粘贴、可被历史/缓存留存的地方, 等于泄凭据。"""
+        bare = "http://127.0.0.1:%d" % DSH_PORT
+        if not self._boot_log_owns:
+            return bare, False
+        u = parse_dsh_boot_web_url()
+        return (u, True) if u else (bare, False)
 
     @staticmethod
     def lock_path():
@@ -742,7 +805,34 @@ class DshRunner:
                                     "是 = 现在自动重建后启动\n否 = 跳过重建直接启动(可能报旧产物错误)" % (bs["head"][:8], head[:8]))}
             if head and not bs.get("head"):
                 state.save_build_state(head)
+        self._audit_renames_async(dsh_dir)   # 异步, 不阻塞启动(见方法注释)
         return self._start_inner(profile)
+
+    def _audit_renames_async(self, dsh_dir):
+        """启动链尾的轻量改名审计(异步): 上游升级把包改名后, 受影响 preset 的每次
+        新建会话都被拒(never started → agent-preset/invalid), 直到有人点修复 ——
+        这里把它变成"启动即发现、阻断级自动重放"。只读扫描 + 守恒闸保护的写盘,
+        与手动「检查/修复」共用同一份规则与修复代码(compat.repair_preset_renames)。
+        """
+        if not dsh_dir or not os.path.isdir(dsh_dir):
+            return
+        if self._rename_audit_pending:
+            return
+        self._rename_audit_pending = True
+
+        def work():
+            try:
+                import compat as _compat      # 延迟导入: core 的导入序有约束(见 lineage.py)
+                n_block, n_files = _compat.repair_preset_renames(dsh_dir, self.hub.log)
+                if n_block:
+                    self.hub.log("[兼容] 启动改名检查: %d 处阻断级旧名引用, 已重放修复 %d 个文件"
+                                 "(守恒校验不过的文件不会写盘, 详见上方日志)" % (n_block, n_files))
+            except Exception as ex:
+                self.hub.log("[兼容] ⚠ 启动改名检查失败(%s: %s)" % (type(ex).__name__, ex))
+            finally:
+                self._rename_audit_pending = False
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _sudo_preflight(self):
         """管理员模式预检: 返回 None = 可无人值守提权, 否则返回不可用的原因。
@@ -753,7 +843,19 @@ class DshRunner:
           - NoNewPrivs: 启动器进程继承了内核 NNP 位(从受限会话/沙箱里拉起的后台服务),
             该位禁止任何 exec 获得新权限 → sudo 永久失效
           - 需要密码: 无人值守服务无法交互输密码
+
+        结论按进程缓存(真机 2026-12-05): 无 TTY 的后台服务里 `sudo -n` 必失败, 结论
+        不会自己变; 每次启动都重跑并重报"管理员模式不可用"只是噪音。要换结论
+        (配了 NOPASSWD 等)请重启启动器。
         """
+        if self._sudo_preflight_done:
+            return self._sudo_preflight_cache
+        why = self._sudo_preflight_probe()
+        self._sudo_preflight_done = True
+        self._sudo_preflight_cache = why
+        return why
+
+    def _sudo_preflight_probe(self):
         if not procman.which("sudo"):
             return "环境里没有 sudo"
         try:
@@ -818,7 +920,9 @@ class DshRunner:
             if why:
                 # 与 Windows 不同: 那边提权是读游戏内存的硬需求(失败必须停), Linux 下
                 # DSH 装在用户目录, root 并非必需 → 降级普通启动并显式告知原因
-                self.hub.log("[DSH] ⚠ 管理员模式不可用: %s" % why)
+                if not self._sudo_warned:      # 同因噪音只报一次(预检结论已缓存, 见上)
+                    self.hub.log("[DSH] ⚠ 管理员模式不可用: %s" % why)
+                    self._sudo_warned = True
                 self.hub.log("[DSH] 本次自动按普通启动(Linux 下 DSH 不需要 root);"
                              "确需提权请给该用户配 sudoers NOPASSWD, 或取消勾选“管理员模式”")
                 want_admin, demoted = False, True
@@ -870,6 +974,7 @@ class DshRunner:
             self.proc = subprocess.Popen(argv, stdout=fh, stderr=subprocess.STDOUT,
                                          stdin=subprocess.DEVNULL, **kwargs)
             self._tailer_fh = fh
+            self._boot_log_owns = True   # 这个 DSH 的横幅会写进本文件 → 令牌可取(见 dsh_web_url)
             return True
         except Exception as ex:
             self.hub.error_ex(ex, "DSH 启动失败")
@@ -927,7 +1032,7 @@ class DshRunner:
                         with open(DSH_BOOT_LOG, "r", encoding="utf-8", errors="replace") as f:
                             f.seek(pos)
                             chunk = f.read()
-                        pos = f.tell()
+                            pos = f.tell()   # 必须在 with 内(同 _file_tail_loop): 关闭后 tell() 抛 ValueError, 尾随线程会当场死掉
                         for ln in chunk.splitlines():
                             if ln.strip():
                                 self.hub.log("[dsh] " + ln)
@@ -982,6 +1087,9 @@ class DshRunner:
         """
         self.tracker = procman.ProcessTracker(pid)
         self.status = "running"
+        # 接管的不是启动器 spawn 的进程: 它的横幅不会写进 DSH_BOOT_LOG, 文件里残留的是上一次
+        # 启动会话的旧令牌。置假, 让 dsh_web_url 回退裸 URL(宁可撞墙也不拿错令牌误导用户)。
+        self._boot_log_owns = False
         self.hub.log("%s (PID %d)" % (log_prefix, pid))
         self.hub.log("── DSH 接管 pid=%d(%s): 控制续接 ──" % (pid, log_prefix))
         self._ensure_tailer_alive()
@@ -1011,6 +1119,7 @@ class DshRunner:
         self.takeover_suppress_until = time.time() + 45.0
         self.verify_stop.set()
         self._stop_tailer()
+        self._boot_log_owns = False   # 进程要没了: 别再拿这条横幅的令牌去开浏览器
         # PID 复用防线: tracker 带 StartTime, poll() 非 None 就说明这个 PID 已经不是
         # 我们记下的那一个(接管来的 DSH 退出后 PID 被复用是真实发生过的场景)。以前
         # 直接拿 tracker.pid 送进 kill_process_tree → 给无辜进程发 SIGTERM 再 SIGKILL
@@ -1056,8 +1165,16 @@ class DshRunner:
                             self.hub.log("[DSH] ⚠ 已下发 sudo kill 但进程 PID %d 仍在, 请手动结束" % pid)
                         else:
                             # 以前 Popen 不查返回码, sudo 要密码/无 NOPASSWD 时也报"已下发"
-                            self.hub.log("[DSH] ⚠ 进程 PID %d 属主不是本人且提权失败(%s), 请手动 sudo kill"
-                                         % (pid, ((r.stderr or r.stdout or "").strip() or "无权限")[:120]))
+                            _why = ((r.stderr or r.stdout or "").strip() or "无权限")[:120]
+                            _own = procman.owner_uid(pid)
+                            if _own is not None and _own == os.getuid():
+                                # 属主是本人: 普通停止不可能杀不掉(除非 D 状态), 真因是
+                                # sudo 提权不可用 —— 不能再误导用户去 sudo kill 自己的进程
+                                self.hub.log("[DSH] ⚠ 进程 PID %d 属主是本人但普通停止未生效, "
+                                             "且 sudo 提权不可用(%s); 请复核进程是否仍在" % (pid, _why))
+                            else:
+                                self.hub.log("[DSH] ⚠ 进程 PID %d 属主不是本人且提权失败(%s), 请手动 sudo kill"
+                                             % (pid, _why))
                     except OSError as ex:
                         self.hub.log("[DSH] 无法停止进程 PID %d,请手动结束: %s" % (pid, ex))
                 else:
