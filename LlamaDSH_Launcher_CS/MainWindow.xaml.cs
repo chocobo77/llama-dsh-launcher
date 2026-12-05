@@ -62,6 +62,13 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 
 	private string? _dshBootLogPath;
 
+	// boot log 里的令牌横幅是否属于**当前**进程(等价 Linux _boot_log_owns): 只有本次会话由启动器
+	// 拉起的 DSH 才会把 `dsh web: …?token=…` 横幅写进 _dshBootLogPath(WMI/提权/普通三条启动路径
+	// 都把 stdout 重定向到该文件)。接管/收编的外部 DSH 不写这个文件, 里面残留的是上一次启动会话
+	// 的旧令牌 —— 拿旧令牌开浏览器只会撞同一堵墙还更迷惑, 所以宁可回退裸 URL。
+	// 此标志是 DshWebUrl() 取不取令牌的闸门(启动成功置真; 接管/停止置假)。
+	private volatile bool _dshBootLogOwned;
+
 	private CancellationTokenSource? _dshTailCts;
 
 	// ===== 活体接管(12-03: DSH 内自主重启会让面板丢失进程控制) =====
@@ -196,6 +203,9 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 
 	// 启动前检查(残留锁/升级检测)进行中标记: 检查已移出 UI 线程, 期间再点按钮会并发两次
 	private bool _dshPrepareBusy;
+
+	// 启动链改名审计单飞(等价 Linux _rename_audit_pending): 同一时刻只跑一份(重试/连点启动不重复扫插件目录)
+	private volatile bool _dshRenameAuditPending;
 
 	/// <summary>测试启动时临时打开了 --log-verbose，停止后需要还原。</summary>
 	private bool _vramTestVerboseRestore;
@@ -5612,6 +5622,9 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 				DshMaintenance.SaveBuildState(head);
 				Log("[DSH] 已记录 DSH 构建基线 HEAD " + head.Substring(0, 7) + " (之后仓库升级将提示自动重建)");
 			}
+			// 启动链尾: 把改名审计丢到后台(不阻塞启动; 异常在 work 内兜住, 不会抛到 UI 线程)。
+			// 与 Linux _prepare_then_start 同位: 重建询问走"是"时本方法会被重建完成回调再次进入, 审计自然跟着再跑。
+			AuditRenamesAsync(dshDir);
 			StartDsh();
 			started = true;
 		}
@@ -6469,6 +6482,20 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			{
 				text2 = "npx --yes @deepseek-ai/dsh web --no-open";
 			}
+			// 普通启动路径也把 DSH 的 stdout 重定向到 boot log(与 WMI/提权路径、Linux _spawn 同口径):
+			// `dsh web: …?token=…` 横幅是令牌唯一落盘处, DshWebUrl 从这里取令牌(见 DshBootLog)。
+			// 管道保留不动: cmd 退出 → 泵 EOF → OnDshDone 的退出检测不变; 界面日志改由文件尾随供给
+			// (与另两条启动路径同款)。截断失败不拦启动: 解析取"最后一条"横幅, 残留旧横幅不会被误取。
+			string normalBootLog = Path.Combine(Path.GetTempPath(), "LlamaDSH_dsh_boot.log");
+			try
+			{
+				File.WriteAllText(normalBootLog, "");
+			}
+			catch
+			{
+			}
+			_dshBootLogPath = normalBootLog;
+			text2 += " >> \"" + normalBootLog + "\" 2>&1";
 			ProcessStartInfo startInfo = new ProcessStartInfo
 			{
 				FileName = "cmd.exe",
@@ -6487,6 +6514,8 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			{
 				throw new Exception("● 启动失败");
 			}
+			_dshBootLogOwned = true;   // 这个 DSH 的横幅会写进 boot log → 令牌可取(见 DshWebUrl)
+			StartDshLogTailer(normalBootLog);
 			SaveState();
 			PumpProcessStreams(_dshProc, "[dsh] ", delegate
 			{
@@ -6592,6 +6621,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 				}
 			}
 			StartDshLogTailer(text2);
+			_dshBootLogOwned = true;   // 这个 DSH 的横幅会写进 boot log → 令牌可取(见 DshWebUrl)
 			return true;
 		}
 		catch (Exception ex)
@@ -6695,6 +6725,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			Process.Start(processStartInfo);
 			_dshAdminMode = true;
 			StartDshLogTailer(text);
+			_dshBootLogOwned = true;   // 这个 DSH 的横幅会写进 boot log → 令牌可取(见 DshWebUrl)
 			return true;
 		}
 		catch (Exception ex)
@@ -7051,6 +7082,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 	{
 		// 抑制窗口：停止收尾期间 3080/3090 未必马上让位，活体接管不能把"正在死的实例"接回来
 		_dshTakeoverSuppressUntil = Environment.TickCount64 + 45000;
+		_dshBootLogOwned = false;   // 进程要没了: 别再拿这条横幅的令牌去开浏览器(见 DshWebUrl)
 		// 桌面壳与 Web host 都要清（在场才动手）：停止就是停止，不按界面方式挑对象。
 		// 壳的收尾在 FinishStopShellAsync 后台核对（3090 让位才报"已停止"，残留如实报停止失败）。
 		bool shellWasUp = ShellUp();
@@ -7300,15 +7332,72 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		}
 	}
 
+	/// <summary>(Url, HadToken): 交给系统浏览器打开的 DSH web 地址(移植 Linux dsh_web_url)。
+	/// 本会话由启动器拉起、且 boot log 里取到了带令牌的横幅 → 返回带 `?token=` 的 URL
+	/// (dsh 原生 `GET /?token=…` → 303+cookie, 越过"连接到此 Host"登录墙); 否则回退裸 URL。
+	/// 令牌**只**经此返回值流向 Process.Start 打开的 URL, 绝不进 Log/ShowNotice/agent 响应/
+	/// 任何 UI 文本 —— 那几处都会把令牌摊给用户可粘贴、可被历史/缓存留存的地方, 等于泄凭据
+	/// (日志侧另有 AppLog.Redact 兜底 DSH 自己打出的横幅行)。</summary>
+	private (string Url, bool HadToken) DshWebUrl()
+	{
+		string bare = "http://127.0.0.1:3080";
+		if (!_dshBootLogOwned)
+		{
+			return (bare, false);
+		}
+		string? u = DshBootLog.ParseLastWebUrl(_dshBootLogPath);
+		return u != null ? (u, true) : (bare, false);
+	}
+
+	/// <summary>启动链尾的轻量改名审计(异步, Linux core._audit_renames_async 同语义):
+	/// 上游升级把包改名后, 受影响 preset 的每次新建会话都被拒(never started → agent-preset/invalid),
+	/// 直到有人点修复 —— 这里把它变成"启动即发现、阻断级自动重放"。只读扫描 + 守恒闸保护的写盘,
+	/// 与手动「检查/修复」共用同一份规则与修复代码(DshCompatService)。</summary>
+	private void AuditRenamesAsync(string? dshDir)
+	{
+		if (string.IsNullOrWhiteSpace(dshDir) || !Directory.Exists(dshDir))
+		{
+			return; // 空/无效 DSH 目录: 不值得起线程
+		}
+		if (_dshRenameAuditPending)
+		{
+			return; // 单飞去重: 重试/连点启动不重复扫插件目录
+		}
+		_dshRenameAuditPending = true;
+		Task.Run(delegate
+		{
+			try
+			{
+				var audit = DshCompatService.AuditAndRepairPresetRenamesForStartup(
+					dshDir, DshCompatService.DefaultProfile, delegate (string m) { Log(m); });
+				if (audit.Blocking > 0)
+				{
+					Log("[兼容] 启动改名检查: " + audit.Blocking + " 处阻断级旧名引用, 已重放修复 " + audit.FilesWritten + " 个文件"
+						+ "(守恒校验不过的文件不会写盘, 详见上方日志)");
+				}
+			}
+			catch (Exception ex)
+			{
+				Log("[兼容] ⚠ 启动改名检查失败(" + ex.GetType().Name + ": " + ex.Message + ")");
+			}
+			finally
+			{
+				_dshRenameAuditPending = false;
+			}
+		});
+	}
+
 	/// <summary>「🌐 打开 Web」：打开 Web 方式的 host 界面（3080）。host 未运行时浏览器
-	/// 显示连接失败页——如实反馈，不做拦截。</summary>
+	/// 显示连接失败页——如实反馈，不做拦截。本会话由启动器拉起且 boot log 有令牌横幅时
+	/// 用带 `?token=` 的 URL 打开(越过登录墙); 否则回退裸 URL(见 DshWebUrl)。</summary>
 	private void OpenDsh_Click(object s, RoutedEventArgs e)
 	{
-		string url = "http://127.0.0.1:3080";
-		Log("Open:" + url);
+		var target = DshWebUrl();
+		// 日志只写裸 URL +「(已附启动令牌)」字样: 令牌值绝不进日志/UI(见 DshWebUrl)
+		Log("Open:http://127.0.0.1:3080" + (target.HadToken ? "(已附启动令牌)" : ""));
 		try
 		{
-			Process.Start(new ProcessStartInfo(url)
+			Process.Start(new ProcessStartInfo(target.Url)
 			{
 				UseShellExecute = true
 			});
@@ -7909,7 +7998,9 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 	/// <summary>Web 方式就绪后自动弹一次系统浏览器（启动命令带 --no-open，由面板掌握这一次打开）。
 	/// 每次手动「启动 DSH」只开一次；接管/恢复场景走不到这里，不会自动弹。
 	/// 12-03 起加就绪门控：3080 有监听 ≠ 页面可用（node 早早 bind，页面要再过几秒才就绪），
-	/// 先后台轮询真就绪探测，拿到 HTTP 响应才打开；20s 仍不就绪则不打开并如实写日志。</summary>
+	/// 先后台轮询真就绪探测，拿到 HTTP 响应才打开；20s 仍不就绪则不打开并如实写日志。
+	/// 令牌门控（与「打开 Web」按钮同口径，见 DshWebUrl）：就绪后 boot log 里有带令牌的横幅
+	/// 才带 `?token=` 打开（越过登录墙）；横幅比端口就绪晚几秒时多等几轮，等不到回退裸 URL。</summary>
 	private void TryAutoOpenWeb()
 	{
 		if (_dshFrontAutoOpened || _webReadyWaitInFlight)
@@ -7921,40 +8012,58 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 		{
 			try
 			{
+				bool ready = false;   // 本轮探测里 host 是否就绪过
+				string url = "http://127.0.0.1:3080";
+				bool hadToken = false;
 				for (int i = 0; i < 40; i++) // 最多 20s
 				{
 					Thread.Sleep(500);
-					if (WebReadyProbe())
+					if (!WebReadyProbe())
 					{
-						Dispatcher.BeginInvoke((Delegate)(Action)delegate
-						{
-							_webReadyWaitInFlight = false;
-							if (_dshFrontAutoOpened)
-							{
-								return;
-							}
-							_dshFrontAutoOpened = true;
-							string url = "http://127.0.0.1:3080";
-							Log("Open:" + url + "（就绪探测通过，自动打开）");
-							try
-							{
-								Process.Start(new ProcessStartInfo(url)
-								{
-									UseShellExecute = true
-								});
-							}
-							catch (Exception ex)
-							{
-								LogError(ex, "自动打开 Web 失败");
-							}
-						}, Array.Empty<object>());
-						return;
+						continue;
 					}
+					ready = true;
+					var parsed = DshWebUrl();
+					url = parsed.Url;
+					hadToken = parsed.HadToken;
+					if (hadToken)
+					{
+						break; // 令牌已在手: 立刻开(越过登录墙)
+					}
+					// host 就绪但令牌横幅还没落盘: 再等几轮(横幅与端口就绪几乎同时落盘, Linux 同语义
+					// 实现也复用了探针计数等横幅); 实在等到 20s 封顶仍取不到就回退裸 URL 打开(与修前
+					// 行为相同, 不是倒退)。
+				}
+				if (!ready)
+				{
+					Dispatcher.BeginInvoke((Delegate)(Action)delegate
+					{
+						_webReadyWaitInFlight = false;
+						Log("[Web] 启动后 20s 内页面未就绪，本次不自动打开（可随时点「🌐 打开 Web」手动开）", "WARN");
+					}, Array.Empty<object>());
+					return;
 				}
 				Dispatcher.BeginInvoke((Delegate)(Action)delegate
 				{
 					_webReadyWaitInFlight = false;
-					Log("[Web] 启动后 20s 内页面未就绪，本次不自动打开（可随时点「🌐 打开 Web」手动开）", "WARN");
+					if (_dshFrontAutoOpened)
+					{
+						return;
+					}
+					_dshFrontAutoOpened = true;
+					// 日志只写裸 URL + 标记: 令牌值绝不进日志/UI(见 DshWebUrl)
+					Log("Open:http://127.0.0.1:3080（就绪探测通过，自动打开）" + (hadToken ? "，已附启动令牌，免登录墙" : ""));
+					try
+					{
+						Process.Start(new ProcessStartInfo(url)
+						{
+							UseShellExecute = true
+						});
+					}
+					catch (Exception ex)
+					{
+						LogError(ex, "自动打开 Web 失败");
+					}
 				}, Array.Empty<object>());
 			}
 			catch (Exception ex)
@@ -8134,7 +8243,10 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 				if (!string.IsNullOrWhiteSpace(text) && (!(text == _lastLogLine) || text.StartsWith("[Perf] Error")))
 				{
 					_lastLogLine = text;
-					stringBuilder.AppendLine(text);
+					// 界面显示也过脱敏(与 Linux LogHub.log 先 redact 再进环/界面同口径): DSH 自己的
+					// 启动横幅 `dsh web: …?token=…` 会经尾随/泵流到这里, 不脱敏令牌就会明文摊在面板上。
+					// run.log/环/agent 响应在 AppendRunLog 里各自已脱敏, 这里补的是 UI 这一路。
+					stringBuilder.AppendLine(AppLog.Redact(text));
 					AppendRunLog(text, item.Level);
 					ParseTimings(text);
 				}
@@ -10747,6 +10859,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			return;
 		}
 		_dshTracker = new ProcessTracker(pid);
+		_dshBootLogOwned = false;   // 接管的不是启动器 spawn 的进程: 它的横幅不会写进 boot log, 文件里残留的是上一次会话的旧令牌(见 DshWebUrl)
 		BtnDshStart.IsEnabled = false;
 		BtnDshStop.IsEnabled = true;
 		BtnDshRestart.IsEnabled = BtnDshStop.IsEnabled;

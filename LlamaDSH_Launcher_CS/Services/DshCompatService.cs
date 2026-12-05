@@ -2697,6 +2697,84 @@ public static class DshCompatService
                 log?.Invoke("[兼容] 上游改名引用检查: 待重放 " + total + " 处" + coverageNote);
         }
 
+        /// <summary>启动链专用轻量审计(移植 Linux compat.audit_preset_renames): 只跑插件枚举 + 改名引用扫描,
+        /// 不做 --dump-config/环境探针/node 版本探测/registry 查询 —— 启动链要的是"改名引用在不在",
+        /// 不是全维体检。与全量 Audit 共用同一份规则(PackageRenames + AuditPresetRenames + DshPluginRename),
+        /// 报告处数与修复处数不分叉。</summary>
+        public static DshCompatReport AuditPresetRenamesLight(string dshDir, string? profile, Action<string>? log)
+        {
+                DshCompatReport r = new DshCompatReport
+                {
+                        DshDir = (dshDir ?? "").Trim().Trim('"'),
+                        Profile = string.IsNullOrWhiteSpace(profile) ? DefaultProfile : profile.Trim()
+                };
+                if (r.DshDir.Length == 0)
+                {
+                        // 不写死盘符: 与 Audit 同口径按快速已知位置探测(状态文件/Running 进程/profile junction/常见位置), 不全盘检索
+                        r.DshDir = Toolchain.ResolveDshDir("", allowFullSearch: false) ?? "";
+                }
+                r.ProfileDir = ResolveProfileDir(r.Profile);
+                r.ProfileManifestPath = Path.Combine(r.ProfileDir, "package.json");
+                if (string.IsNullOrWhiteSpace(r.DshDir) || !Directory.Exists(r.DshDir))
+                {
+                        return r;      // 目录无效: 不值得继续(调用方 AuditRenamesAsync 已把关, 这里是兜底)
+                }
+                // 插件枚举对齐 Linux audit_plugins 的直接依赖口径: profile manifest 的 dependencies → 解析安装目录。
+                // pnpm 传递依赖不是插件、不参与改名扫描; 扫描只需要"装了哪些插件、目录在哪"。
+                try
+                {
+                        JsonNode? root = TryReadManifest(r.ProfileManifestPath);
+                        JsonObject? deps = root?["dependencies"] as JsonObject;
+                        if (deps != null)
+                        {
+                                foreach (KeyValuePair<string, JsonNode?> kv in deps)
+                                {
+                                        string? dir = ResolveInstalledPackageDir(kv.Key, r.ProfileDir, r.DshDir);
+                                        r.Plugins.Add(new DshPluginInfo
+                                        {
+                                                Name = kv.Key,
+                                                Dir = dir ?? "",
+                                                Installed = dir != null
+                                        });
+                                }
+                        }
+                }
+                catch
+                {
+                        // manifest 读不动: 插件列表为空, AuditPresetRenames 自然跳过(与"没有插件"同形, 不拦启动链)
+                }
+                AuditPresetRenames(r, log);
+                return r;
+        }
+
+        /// <summary>启动链专用: 轻量审计 + 仅对**阻断级**(preset 声明仍写旧名)的改名引用做重放修复。
+        /// 修复走与手动「检查/修复」完全相同的代码路径(RepairPresetRenamesCore: 按文件聚合、守恒校验、
+        /// .bak-compat-* 备份、原子写) —— 守恒校验不过的文件整份回退不写盘。
+        /// 非阻断(仅运行时代码里的旧行 id 比较)只报告不自动改: 那不影响新建会话, 改不改由用户决定。
+        /// 返回 (阻断处数, 实际写盘文件数)。</summary>
+        public static (int Blocking, int FilesWritten) AuditAndRepairPresetRenamesForStartup(string dshDir, string? profile, Action<string>? log)
+        {
+                DshCompatReport r = AuditPresetRenamesLight(dshDir, profile, log);
+                List<DshPresetRenameFix> blocking = r.PresetRenameFixes.Where((DshPresetRenameFix f) => f.PresetRow).ToList();
+                int nonBlocking = r.PresetRenameFixes.Count - blocking.Count;
+                if (nonBlocking > 0)
+                {
+                        // 非阻断级只报告不改(Linux repair_preset_renames 同口径: 只重放 preset 声明仍写旧名的)
+                        log?.Invoke("[兼容] 启动改名检查: 另有 " + nonBlocking + " 处非阻断级旧名引用(仅运行时代码, 不阻断启动), 只报告不自动修改");
+                }
+                if (blocking.Count == 0)
+                {
+                        return (0, 0);
+                }
+                // 报告收缩到阻断级条目后走既有修复路径 —— 规则/守恒校验/备份/原子写都是同一份代码
+                DshCompatReport only = new DshCompatReport();
+                only.PresetRenameFixes.AddRange(blocking);
+                // 返回值是"处理处数", 写盘文件数在 out 参数 —— 启动审计的「已重放修复 M 个文件」必须用后者(Linux 同口径);
+                // 曾把返回值当文件数用(out _ 丢弃真值), 处数≠文件数时报告数字虚高
+                RepairPresetRenamesCore(only, log, out int filesWritten);
+                return (blocking.Count, filesWritten);
+        }
+
         // ============================== 插件 peer / 解析 ==============================
         /// <summary>插件 peer 兼容审计。preloadedProbe: Audit 已并行预取的探针结果（null = 同步补跑）。
         /// 仅内部调用；probe 数据类型是私有的，故本方法收为 internal。</summary>
@@ -6049,6 +6127,12 @@ process.stdout.write(JSON.stringify(out));
         /// <summary>重放上游包改名：把插件文本里的旧 token 改成新 token（跳过补丁标记行与路径式用法），
         /// 改过的文件先备份 .bak-compat-*。纯改名，不动结构与缩进。</summary>
         public static int RepairPresetRenames(DshCompatReport report, Action<string>? log)
+                => RepairPresetRenamesCore(report, log, out _);
+
+        /// <summary>RepairPresetRenames 的实际实现；filesWritten = 实际写盘的文件数
+        /// （守恒校验不过 / 已被上游或上次重放改好的文件不计入）。启动链的阻断级重放复用本入口
+        /// （见 AuditAndRepairPresetRenamesForStartup），守恒校验、.bak-compat-* 备份、原子写同一条路径。</summary>
+        private static int RepairPresetRenamesCore(DshCompatReport report, Action<string>? log, out int filesWritten)
         {
                 int files = 0;
                 int changed = 0;
@@ -6106,6 +6190,7 @@ process.stdout.write(JSON.stringify(out));
                         log?.Invoke("[兼容修复] 改名引用重放: 改写 " + files + " 个文件（处理 " + changed + " 处）"
                                 + (failed > 0 ? "，失败 " + failed : "") + "；改前已备份 .bak-compat-*");
                 }
+                filesWritten = files;
                 return changed;
         }
 
