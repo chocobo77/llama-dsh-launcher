@@ -6714,10 +6714,7 @@ check("update/do llama: 已登记目录按 realpath 反查变体并整体委托 
 _dir47 = os.path.join(_tmp, "existing47")
 os.makedirs(_dir47, exist_ok=True)
 open(os.path.join(_dir47, "llama-server"), "w").close()
-try:
-    _r47e = main.api_toolchain_install({"repo": "ggml-org/llama.cpp", "name": "X47", "dir": _dir47})
-finally:
-    pass
+_r47e = main.api_toolchain_install({"repo": "ggml-org/llama.cpp", "name": "X47", "dir": _dir47})
 check("variants/install 拒覆盖已有安装(要更新走变体更新; 要登记走添加已安装)",
       "不会覆盖" in str(_r47e.get("error", "")), str(_r47e)[:160])
 
