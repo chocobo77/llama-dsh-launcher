@@ -2197,8 +2197,9 @@ async function _checkUpdateDshInner(dir) {
     // 单提交本地快照: 与上游无共同祖先, pull --ff-only 永远不成。更新=备份分支+对齐到上游
     const v = await showModal({
       title: "DSH 更新(本地快照)",
-      body: mEsc(`该目录是本地源码快照(${r.head}),与上游历史无关联,落后 ${r.behind} 个提交。\n\n`
-        + `将把 ${r.branch} 对齐到上游(旧快照保留为 launcher-snapshot-* 分支)。\n要求工作区完全干净;完成后需「🔨 重建 DSH」。\n\n继续?`),
+      body: mEsc(`该目录是本地源码快照(${r.head}):与上游历史无关联, 普通的 git pull 无法更新它, 落后 ${r.behind} 个提交。\n\n`
+        + `将把 ${r.branch} 强制对齐到上游(git reset --hard;旧快照保留为 launcher-snapshot-* 分支)。\n`
+        + `要求工作区完全干净;⚠ 已忽略的本地文件若与上游文件同名会被覆盖;完成后需「🔨 重建 DSH」。\n\n继续?`),
       buttons: [{ label: "取消", value: "no" }, { label: "对齐到上游", cls: "primary", value: "yes" }]
     });
     if (v !== "yes") return;

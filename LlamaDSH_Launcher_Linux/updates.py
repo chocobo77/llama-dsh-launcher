@@ -637,15 +637,34 @@ def _dsh_resync_snapshot(dsh_dir, log):
     if dirty:
         return False, ("工作区不干净(%d 项改动/未跟踪文件), 快照对齐会覆盖它们, 已中止。\n"
                        "请先提交或自行备份这些文件, 再点更新:\n%s" % (len(dirty), "\n".join(dirty[:8])))
-    rc, branch, _ = _git(dsh_dir, "rev-parse", "--abbrev-ref", "HEAD")
-    branch = (branch or "").strip()
-    if rc != 0 or not branch or branch == "HEAD":
+    # reset --hard 会覆盖"被忽略但与上游目标树文件同名"的本地文件(node_modules 之外的自建
+    # 产物等)。对照树必须是**上游目标提交**(2026-12-06 首版拿本地分支 ls-tree, 本地树里当然
+    # 没有上游的新文件, 闸恒空 —— 复现跑被覆盖才抓到), 所以先把上游抓下来再查(审查 2026-12-06)。
+    _rcb, _br, _ = _git(dsh_dir, "rev-parse", "--abbrev-ref", "HEAD")
+    if _rcb != 0 or not (_br or "").strip() or _br == "HEAD":
         return False, "仓库处于 detached HEAD 状态, 无法对齐快照"
     rc, old_head, _ = _git(dsh_dir, "rev-parse", "HEAD")
     old_head = (old_head or "").strip()
     ref_fmt, err = _dsh_fetch(dsh_dir, direct_timeout=30)
     if err:
         return False, err
+    rc, ign, _ = _git(dsh_dir, "ls-files", "--others", "-i", "--exclude-standard", "--directory")
+    if rc == 0 and (ign or "").strip():
+        clash = []
+        for cand in (ref_fmt % _br, ref_fmt % "master"):
+            rc, tree, _ = _git(dsh_dir, "ls-tree", "-r", "--name-only", cand)
+            if rc != 0:
+                continue
+            tracks = set((tree or "").split())
+            clash = sorted({l.rstrip("/") for l in ign.splitlines()
+                            if l.strip() and l.rstrip("/") in tracks})
+            if clash:
+                break
+        if clash:
+            return False, ("这些**被忽略**的本地文件与上游目标分支的文件同名, 对齐(reset --hard)会覆盖它们, "
+                           "已中止(未做任何改动):\n%s\n确认可以覆盖的, 请自行移走或删除后重试。"
+                           % "\n".join(clash[:8]))
+    branch = _br
     target = ""
     for cand in (ref_fmt % branch, ref_fmt % "master"):
         rc, h, _ = _git(dsh_dir, "rev-parse", "--verify", "--quiet", cand)
@@ -663,8 +682,17 @@ def _dsh_resync_snapshot(dsh_dir, log):
     log("[更新] 旧快照已保留为分支 %s(%s)" % (bak, old_head[:8]))
     rc, out = _run_git(dsh_dir, ["reset", "--hard", target], 600)
     if rc != 0:
-        return False, "对齐到上游失败(备份分支 %s 仍在, 可 git reset --hard %s 找回): %s" % (
-            bak, bak, (out or "")[-400:])
+        # reset 被中断时 HEAD 可能已经移动/工作区半切换: 如实说明并给两个方向的找回命令
+        _rc2, _head2, _ = _git(dsh_dir, "rev-parse", "HEAD")
+        moved = _rc2 == 0 and (_head2 or "").strip() not in ("", old_head)
+        return False, ("对齐到上游失败。备份分支 %s 仍在:\n"
+                       "  放弃对齐: git -C \"%s\" reset --hard %s\n"
+                       "  完成对齐: git -C \"%s\" reset --hard %s\n"
+                       "%s\n错误输出: %s" % (
+                           bak, dsh_dir, bak, dsh_dir, target,
+                           ("⚠ HEAD 在中断前已经移动(%s), 工作区可能是半切换状态, 请按上面任一命令收尾。"
+                            % _head2[:8]) if moved else "HEAD 未移动, 工作区保持原样。",
+                           (out or "")[-400:]))
     log("[更新] %s 已对齐到上游 %s(%s)" % (branch, target[:8], target_ref))
     return True, ("本地快照已对齐到上游 %s → %s(分支 %s);旧快照保留在分支 %s。"
                   "源码已换, 请「🔨 重建 DSH」后再启动" % (old_head[:8], target[:8], branch, bak))

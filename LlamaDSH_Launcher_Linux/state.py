@@ -168,7 +168,8 @@ def _rotate_backups(path):
     # 文件名带微秒: 同一秒内连存两次(测试/脚本里很常见)不能互相覆盖
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     shutil.copy2(path, "%s.bak-%s" % (path, stamp))
-    olds = sorted(_glob.glob(path + ".bak-2*"))
+    # 配置目录名可能含 glob 元字符([ ] 等): 不 escape 会匹配不到/匹配错(审查 2026-12-06)
+    olds = sorted(_glob.glob(_glob.escape(path) + ".bak-2*"))
     for old in olds[:-_BACKUP_KEEP]:
         try:
             os.remove(old)

@@ -6047,6 +6047,32 @@ _git24(_norem41b, "init", "-q"); _git24(_norem41b, "add", "a.txt"); _git24(_nore
 _ok41d, _m41d = updates.dsh_set_upstream(_norem41b, _up41)
 check("反向对照: 本地路径(裸仓库)仍放行", _ok41d is True
       and _git24(_norem41b, "remote", "get-url", "origin").stdout.strip() == _up41, str((_ok41d, _m41d[:80])))
+# 41.6 reset --hard 会覆盖"被忽略但与上游文件同名"的本地文件(审查 2026-12-06): 名单非空必须拒绝
+_sn41 = os.path.join(_tmp, "snapneg41")
+os.makedirs(_sn41)
+_io41 = io.open(os.path.join(_sn41, "a.txt"), "w", encoding="utf-8"); _io41.write("mine\n"); _io41.close()
+_git24(_sn41, "init", "-q", "-b", "master"); _git24(_sn41, "add", "a.txt")
+_git24(_sn41, "commit", "-q", "-m", "snap")
+_io41 = io.open(os.path.join(_sn41, "ignoreme.txt"), "w", encoding="utf-8"); _io41.write("local\n"); _io41.close()
+_io41 = io.open(os.path.join(_sn41, ".gitignore"), "w", encoding="utf-8"); _io41.write("ignoreme.txt\nsafe-local.txt\n"); _io41.close()
+_git24(_sn41, "add", ".gitignore"); _git24(_sn41, "commit", "-q", "--amend", "--no-edit")
+_io41 = io.open(os.path.join(_sn41, "safe-local.txt"), "w", encoding="utf-8"); _io41.write("keep\n"); _io41.close()
+# 上游(同一个仓库, 模拟): 给 seed 加一个上游文件 ignoreme.txt 并推走
+_io41 = io.open(os.path.join(_seed41, "ignoreme.txt"), "w", encoding="utf-8"); _io41.write("upstream\n"); _io41.close()
+_git24(_seed41, "add", "ignoreme.txt"); _git24(_seed41, "commit", "-q", "-m", "track ignored name")
+_push41 = _git24(_seed41, "push", "-q", "origin", "master")
+check("夹具自检: 上游已带上 ignoreme.txt(否则 41.6 的拒绝闸测不到)",
+      _push41.returncode == 0 and "ignoreme.txt" in _git24(_up41, "ls-tree", "-r", "--name-only", "master").stdout,
+      _push41.stderr[:120])
+# 给快照指好上游(_up41), 否则会被 no_remote 闸挡在冲突检查之前
+updates.dsh_set_upstream(_sn41, _up41)
+_ok41g, _m41g = updates.dsh_pull(_sn41, lambda t: None)
+check("快照对齐: 被忽略的本地文件与上游文件同名(ignoreme.txt) → 点名拒绝, safe-local 不受牵连",
+      _ok41g is False and "ignoreme.txt" in _m41g and "同名" in _m41g
+      and io.open(os.path.join(_sn41, "ignoreme.txt"), encoding="utf-8").read() == "local\n"
+      and io.open(os.path.join(_sn41, "safe-local.txt"), encoding="utf-8").read() == "keep\n"
+      and not [b for b in _git24(_sn41, "branch", "--list", "launcher-snapshot-*").stdout.split()],
+      str((_ok41g, _m41g[:200])))
 _src41 = io.open("updates.py", encoding="utf-8").read()
 check("白名单实现落在代码里: https/http/git@/ssh/file 五形态", '"https://"' in _src41 and '"git@"' in _src41
       and '"ssh://"' in _src41 and '"file://"' in _src41, "")
