@@ -911,7 +911,12 @@ public partial class LlamaManagerWindow : Window
 			UpdateButtons(true, llamaRun);
 			BtnCheckUpdate.Content = "⏳ 检查中...";
 			int? local = await Task.Run(() => UpdateService.GetLocalLlamaBuild(dir));
-			string backendUpd = _resolveBackend();
+			// 2026-12-06 回移 Linux 的 strict 后端闸门（2026-12-05 真机事故）：目录里已经装了某后端
+			// （DetectBackend 探得到）时取包后端就是它，且禁止跨后端回退；探不到才回落 _resolveBackend
+			// （方案手选/显卡自动，允许回退）。主窗口 CheckLlamaUpdateAsync 与此处必须同源。
+			string detectedBackend = await Task.Run(() => UpdateService.DetectedUpdateBackend(dir));
+			bool strictBackend = detectedBackend.Length > 0;
+			string backendUpd = strictBackend ? detectedBackend : _resolveBackend();
 			// 血缘（2026-11-29 prism 事故）：变体记录 TagPrefix 则按它过滤；未记录且仓库非官方
 			// 按「任意 fork 前缀、排除官方形态」放行
 			string expectedPrefix = v.TagPrefix ?? (v.Repo.Trim().Equals("ggml-org/llama.cpp", StringComparison.OrdinalIgnoreCase) ? "" : "?");
@@ -925,12 +930,30 @@ public partial class LlamaManagerWindow : Window
 				Log($"[更新] 已拒绝: 变体名声明 fork 家族 {family.TrimEnd('-')} 但登记仓库为官方 ({v.Name})");
 				return;
 			}
-			Log($"[更新] 检查变体「{v.Name}」: 目录 {dir}，仓库 {v.Repo}，后端 {backendUpd}" + (expectedPrefix.Length > 0 ? $"，tag 前缀 {(expectedPrefix == "?" ? "fork(未记录)" : expectedPrefix.TrimEnd('-'))}" : ""));
-			UpdateService.LlamaReleaseInfo? latest = await Task.Run(() => UpdateService.FetchLatestLlamaRelease(v.Repo, backendUpd, local, expectedPrefix));
+			// 共用目录（Linux main.py:1620 同口径）：检查阶段只提示，下载前那道闸才拒绝
+			List<string> sharedAtCheck = UpdateService.VariantsSharingDir(_variants, v, dir);
+			Log($"[更新] 检查变体「{v.Name}」: 目录 {dir}，仓库 {v.Repo}，后端 {backendUpd}（{(strictBackend ? "按目录里已装的" : "按显卡/手选")}）" + (expectedPrefix.Length > 0 ? $"，tag 前缀 {(expectedPrefix == "?" ? "fork(未记录)" : expectedPrefix.TrimEnd('-'))}" : "")
+				+ (sharedAtCheck.Count > 0 ? "；⚠ 该目录另被变体共用: " + string.Join("、", sharedAtCheck) : ""));
+			bool strictMiss = false;
+			UpdateService.LlamaReleaseInfo? latest = await Task.Run(delegate
+			{
+				bool miss;
+				UpdateService.LlamaReleaseInfo? r = UpdateService.FetchLatestLlamaRelease(v.Repo, backendUpd, local, expectedPrefix, strictBackend, out miss);
+				strictMiss = miss;
+				return r;
+			});
 			BtnCheckUpdate.Content = "🔄 检查更新";
 			UpdateButtons(true, llamaRun);
 			if (latest == null)
 			{
+				if (strictMiss)
+				{
+					// 严格闸门命中：上游有 release，但没有目录里那个后端的包——不是网络问题
+					string strictMsg = UpdateService.StrictBackendMissMessage(v.Repo, backendUpd, dir);
+					Log("[更新] 变体「" + v.Name + "」: " + strictMsg.Replace("\n", " "));
+					Notice(strictMsg, isError: true);
+					return;
+				}
 				bool noRel = await Task.Run(() => UpdateService.RepoHasNoReleases(v.Repo));
 				if (noRel)
 				{
@@ -992,6 +1015,16 @@ public partial class LlamaManagerWindow : Window
 				Notice("Llama 已在运行，更新已取消。请先停止服务再更新。", isError: true);
 				return;
 			}
+			// 共用目录闸（2026-12-06 回移 Linux main.py:1566-1585/1683-1685）：同一目录被多个变体登记时，
+			// 「更新这个变体」实际把其它变体的程序也一并换了——点名拒绝，让用户先移除多余登记。
+			List<string> sharedWith = UpdateService.VariantsSharingDir(_variants, v, dir);
+			if (sharedWith.Count > 0)
+			{
+				Log("[更新] 已拒绝: 目录 " + dir + " 被变体 " + string.Join("、", sharedWith) + " 与「" + v.Name + "」共用");
+				Notice("变体「" + v.Name + "」的目录同时被 " + string.Join("、", sharedWith) + " 登记:\n  " + dir
+					+ "\n更新它会一并改掉这些变体的程序。请先「移除」多余的登记（保留一个），再更新。", isError: true);
+				return;
+			}
 			BtnCheckUpdate.Content = "⏳ 下载更新中...";
 			ShowDlPanel("下载 " + latest.AssetName + "（" + (latest.Size / 1048576.0).ToString("F0") + "MB）");
 			var hooks = MakeHooks();
@@ -1008,6 +1041,14 @@ public partial class LlamaManagerWindow : Window
 				if (ver != null && !string.IsNullOrEmpty(ver.Value.commit))
 				{
 					v.Commit = ver.Value.commit;
+				}
+				// 2026-12-06 回写实际装上的后端（Linux main.py:1714-1715 同语义）。CS 的 LlamaVariant 没有
+				// Linux 的 Backend 字段，可存后端的只有 EngineBackend（文档语义是 arcint 的厂商后端，llama
+				// 变体各消费点按 llama 忽略、BackendKind 对不认识的值仍归一 nvidia），这里借用它留痕。
+				string installedBackend = UpdateService.DetectedUpdateBackend(dir);
+				if (installedBackend.Length > 0)
+				{
+					v.EngineBackend = installedBackend;
 				}
 				_changed();
 				RefreshRows();

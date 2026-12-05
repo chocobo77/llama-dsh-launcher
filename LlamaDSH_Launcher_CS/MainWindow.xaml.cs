@@ -2082,7 +2082,14 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			SetLlamaUpdBtn(true, "⏳ 检查中...");
 			int? local = await Task.Run(() => UpdateService.GetLocalLlamaBuild(dir));
 			string repo = CurrentLlamaRepo();
-			string backendUpd = ResolveBackend();
+			// 2026-12-06 回移 Linux 的 strict 后端闸门（2026-12-05 真机事故）：目标目录里已经装了某后端
+			// （DetectBackend 探得到 ggml-hip/cuda/vulkan/sycl 的库）时，取包后端就是它且禁止一切跨后端回退；
+			// 探不到（CPU 构建/空目录）才回落到方案手选/显卡自动的 ResolveBackend（允许回退）。
+			// 事故形态：装了 ROCm 的目录 + 方案后端为空 + AMD 自动后端 vulkan → 「检查更新」按 vulkan 挑包，
+			// 一点更新就用 Vulkan 包整目录覆盖 ROCm 安装。检查与更新两处必须同源（本方法一路带到 apply）。
+			string detectedBackend = await Task.Run(() => UpdateService.DetectedUpdateBackend(dir));
+			bool strictBackend = detectedBackend.Length > 0;
+			string backendUpd = strictBackend ? detectedBackend : ResolveBackend();
 			// 血缘（2026-11-29 prism 事故层1/4）：按变体记录的 TagPrefix 过滤候选 tag——fork 目录
 			// 点更新拿到官方 bNNNNN 就是混装事故的形态。TagPrefix 未记录（旧配置）时按 Repo 推导:
 			// 非 ggml-org 仓库按「非官方形态」放行（候选来自该仓库自身, PrefixOk 仍挡官方 tag）
@@ -2099,11 +2106,29 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 				Log("[更新] 已拒绝: 变体名声明 fork 家族 " + family.TrimEnd('-') + " 但登记仓库为官方 (" + _activeVariant + ")");
 				return;
 			}
-			Log($"[更新] 检查变体「{_activeVariant}」: 目录 {dir}，仓库 {repo}，后端 {backendUpd}" + (expectedPrefix.Length > 0 ? $"，tag 前缀 {expectedPrefix.TrimEnd('-')}" : ""));
-			Services.UpdateService.LlamaReleaseInfo? latest = await Task.Run(() => UpdateService.FetchLatestLlamaRelease(repo, backendUpd, local, expectedPrefix));
+			// 检查阶段只提示不拦（Linux main.py:1620 同口径）；真正的拒绝在下载前的共用目录闸
+			List<string> sharedAtCheck = UpdateService.VariantsSharingDir(_llamaVariants, curVar, dir);
+			Log($"[更新] 检查变体「{_activeVariant}」: 目录 {dir}，仓库 {repo}，后端 {backendUpd}（{(strictBackend ? "按目录里已装的" : "按显卡/手选")}）" + (expectedPrefix.Length > 0 ? $"，tag 前缀 {expectedPrefix.TrimEnd('-')}" : "")
+				+ (sharedAtCheck.Count > 0 ? "；⚠ 该目录另被变体共用: " + string.Join("、", sharedAtCheck) : ""));
+			bool strictMiss = false;
+			Services.UpdateService.LlamaReleaseInfo? latest = await Task.Run(delegate
+			{
+				bool miss;
+				Services.UpdateService.LlamaReleaseInfo? r = UpdateService.FetchLatestLlamaRelease(repo, backendUpd, local, expectedPrefix, strictBackend, out miss);
+				strictMiss = miss;
+				return r;
+			});
 			SetLlamaUpdBtn(false);
 			if (latest == null)
 			{
+				if (strictMiss)
+				{
+					// 严格闸门命中：上游有 release，但没有目录里那个后端的包——不是网络问题
+					string strictMsg = UpdateService.StrictBackendMissMessage(repo, backendUpd, dir);
+					Log("[更新] 变体「" + _activeVariant + "」: " + strictMsg.Replace("\n", " "));
+					ShowNotice(strictMsg, isError: true);
+					return;
+				}
 				// 分叉：仓库确实没有 Releases（源码 fork 常态）≠ 网络问题——引导 git 更新而不是当报错吓人
 				bool noRel = await Task.Run(() => UpdateService.RepoHasNoReleases(repo));
 				if (noRel)
@@ -2169,6 +2194,18 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 				ShowNotice("Llama 运行中，更新已取消。", isError: true);
 				return;
 			}
+			// 共用目录闸（2026-12-06 回移 Linux main.py:1566-1585/1683-1685）：同一目录被多个变体登记时，
+			// 「更新这个变体」实际把其它变体的程序也一并换了。不替用户猜哪个才是要更新的，点名拒绝。
+			List<string> sharedWith = UpdateService.VariantsSharingDir(_llamaVariants, curVar, dir);
+			if (sharedWith.Count > 0)
+			{
+				SetLlamaUpdBtn(false);
+				string sharedMsg = "变体「" + _activeVariant + "」的目录同时被 " + string.Join("、", sharedWith) + " 登记:\n  " + dir
+					+ "\n更新它会一并改掉这些变体的程序。请先在「🗂 管理引擎版本」里移除多余的登记（保留一个），再更新。";
+				Log("[更新] 已拒绝: 目录 " + dir + " 被变体 " + string.Join("、", sharedWith) + " 与「" + _activeVariant + "」共用");
+				ShowNotice(sharedMsg, isError: true);
+				return;
+			}
 			SetLlamaUpdBtn(true, "⏳ 下载更新中...");
 			// 进度写按钮文本(不刷日志), 阶段行(源切换/完成用时)进运行日志
 			UpdateService.LlamaUpdateHooks hooks = new UpdateService.LlamaUpdateHooks
@@ -2191,6 +2228,19 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 				// TagPrefix/Commit 一并回写（下次检查更新的血缘过滤依据）
 				SetVariantBuild(_activeVariant, latest.Build);
 				BackfillVariantLineage(_activeVariant, dir, latest.ForkPrefix);
+				// 2026-12-06 回写实际装上的后端（Linux main.py:1714-1715 v["Backend"]=detect_backend(dir) 同语义）：
+				// 变体表登记的后端列以「目录里现在装的是什么」为准，省得下次要靠 --version/重探。
+				// 说明: CS 的 LlamaVariant 没有 Linux 那个 Backend 字段，能存后端的只有 EngineBackend
+				//（文档语义是 arcint 的厂商后端 nvidia/amd/intel，llama 变体此前恒 null、各消费点按 llama 忽略），
+				// 这里借用它留痕；BackendKind 对不认识的值仍归一到 nvidia，所以不影响 arcint 判定。
+				if (curVar != null)
+				{
+					string installedBackend = UpdateService.DetectedUpdateBackend(dir);
+					if (installedBackend.Length > 0)
+					{
+						curVar.EngineBackend = installedBackend;
+					}
+				}
 				ShowNotice(m + "\n\n可点“⟳ 重载参数配置”加载新版本参数。");
 			}
 			else
@@ -12470,17 +12520,27 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			if (target == "llama")
 			{
 				int? local = UpdateService.GetLocalLlamaBuild(dir);
-				UpdateService.LlamaReleaseInfo? latest = UpdateService.FetchLatestLlamaRelease(updateRepo, backend, null, expectedPrefix);
+				// 2026-12-06 回移 Linux strict 后端闸门：与界面链同口径——目录里已装的后端探得到就按它取包
+				// 并禁止跨后端回退（agent 无头链此前只按 ResolveBackend，同样会覆盖 ROCm 安装）
+				string detectedAgent = UpdateService.DetectedUpdateBackend(dir);
+				bool strictAgent = detectedAgent.Length > 0;
+				string backendAgent = strictAgent ? detectedAgent : backend;
+				bool missAgent = false;
+				UpdateService.LlamaReleaseInfo? latest = UpdateService.FetchLatestLlamaRelease(updateRepo, backendAgent, null, expectedPrefix, strictAgent, out missAgent);
 				return JsonSerializer.Serialize(new Dictionary<string, object>
 				{
 					["ok"] = latest != null,
 					["target"] = "llama",
 					["dir"] = dir,
+					["backend"] = backendAgent,
+					["backend_source"] = strictAgent ? "detected" : "resolved",
 					["local"] = local,
 					["latest"] = latest?.Build ?? 0,
 					["tag"] = latest?.Tag ?? "",
 					["up_to_date"] = local.HasValue && latest != null && local.Value >= latest.Build,
-					["error"] = (latest == null) ? "上游版本探测失败（GitHub 直连与镜像链都不可用）" : ""
+					["error"] = (latest == null)
+						? (missAgent ? UpdateService.StrictBackendMissMessage(updateRepo, backendAgent, dir) : "上游版本探测失败（GitHub 直连与镜像链都不可用）")
+						: ""
 				}, AgentApi.JsonOpts);
 			}
 			string err = "";
@@ -12555,12 +12615,29 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 					return AgentErr("变体「" + dirVar2.Name + "」名字带 fork 家族前缀 " + fam2.TrimEnd('-') + " 而登记仓库为官方——登记矛盾，已阻止。请在界面「管理引擎版本」移除后重登记选对来源仓库");
 				}
 			}
+			// 共用目录闸（2026-12-06 回移 Linux main.py:1683-1685）：与界面链同口径
+			List<string> sharedAgent = new List<string>();
+			AgentUi<int>(delegate
+			{
+				sharedAgent = UpdateService.VariantsSharingDir(_llamaVariants, dirVar2, dir);
+				return 0;
+			}, 5000);
+			if (sharedAgent.Count > 0)
+			{
+				return AgentErr("变体「" + (dirVar2?.Name ?? "?") + "」的目录同时被 " + string.Join("、", sharedAgent)
+					+ " 登记: " + dir + " —— 更新它会一并改掉这些变体的程序，请先移除多余的登记（保留一个）再更新");
+			}
 			return AgentRunJob("update/do llama", delegate (Action<string> jl)
 			{
-				UpdateService.LlamaReleaseInfo? latest = UpdateService.FetchLatestLlamaRelease(updateRepo2, backend, null, expectedPrefix2);
+				// 后端与检查同源：目录里已装的后端探得到就按它取包并禁止跨后端回退
+				string detectedDo = UpdateService.DetectedUpdateBackend(dir);
+				bool strictDo = detectedDo.Length > 0;
+				string backendDo = strictDo ? detectedDo : backend;
+				bool missDo = false;
+				UpdateService.LlamaReleaseInfo? latest = UpdateService.FetchLatestLlamaRelease(updateRepo2, backendDo, null, expectedPrefix2, strictDo, out missDo);
 				if (latest == null)
 				{
-					return AgentErr("上游版本探测失败，未做任何改动");
+					return AgentErr(missDo ? UpdateService.StrictBackendMissMessage(updateRepo2, backendDo, dir) : "上游版本探测失败，未做任何改动");
 				}
 				(bool ok, string m) = UpdateService.ApplyLlamaUpdateAsync(dir, latest, null, dirVar2?.TagPrefix).GetAwaiter().GetResult();
 				UpdateService.CleanupLauncherTemp();
@@ -12570,6 +12647,12 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 					{
 						SetVariantBuild(dirVar2.Name, latest.Build);
 						BackfillVariantLineage(dirVar2.Name, dir, latest.ForkPrefix);
+						// 与界面链同一处口径：更新成功后回写目录里实际装上的后端（Linux main.py:1714-1715）
+						string installedBackend2 = UpdateService.DetectedUpdateBackend(dir);
+						if (installedBackend2.Length > 0)
+						{
+							dirVar2.EngineBackend = installedBackend2;
+						}
 						_profiles[_currentProfile] = BuildConfig();
 						SaveConfigFile();
 						RefreshLlamaVariantCombo();

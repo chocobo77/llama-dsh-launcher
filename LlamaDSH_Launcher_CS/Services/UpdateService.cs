@@ -214,12 +214,104 @@ public static class UpdateService
 				{
 					return "Vulkan";
 				}
+				// 2026-12-06 补 SYCL（对齐 Linux toolchain._BACKEND_LIBS 的 libggml-sycl）：
+				// 探测不到 SYCL 会让 SYCL 目录在更新时落到「按显卡/手选」的非严格口径
+				if (File.Exists(Path.Combine(probe, "ggml-sycl.dll")) || File.Exists(Path.Combine(probe, "libsycl-proxy.dll")))
+				{
+					return "SYCL";
+				}
 			}
 		}
 		catch
 		{
 		}
 		return "CPU";
+	}
+
+	/// <summary>
+	/// 更新链用的后端探测：把 DetectBackend 的展示值映射成取包 token（小写 rocm/cuda/vulkan/sycl），
+	/// 探不到（CPU 构建、空目录、旧配置）返回 ""。
+	/// 2026-12-05 Linux 真机事故回移（2026-12-06 双端审查）：装了 ROCm 的目录，方案后端为空时 AMD
+	/// 自动后端是 vulkan，「检查更新/更新」按 vulkan 挑包并用它整目录覆盖 ROCm 安装。已装目录取包必须
+	/// 以目录里实际装的后端为准（非空 → strict 锁定该后端）；只有探不到才回落方案后端（允许回退）。
+	/// 对齐 Linux toolchain.detect_backend / update_backend。
+	/// </summary>
+	public static string DetectedUpdateBackend(string dir)
+	{
+		string d = DetectBackend(dir).Trim().ToLowerInvariant();
+		switch (d)
+		{
+			case "rocm":
+			case "cuda":
+			case "vulkan":
+			case "sycl":
+				return d;
+			default:
+				// "cpu"/未知 = 探测不到既定后端（Linux 侧返回 ""，同样按非严格口径回落）
+				return "";
+		}
+	}
+
+	/// <summary>严格闸门命中「该后端没有预编译包」时给用户的文案（对齐 Linux toolchain.py:721-723）。</summary>
+	public static string StrictBackendMissMessage(string repo, string backend, string dir)
+	{
+		return "上游 " + repo + " 这版没有 " + backend + " 的预编译包。\n"
+			+ "目标目录里装的就是 " + backend + " 构建：\n  " + (string.IsNullOrWhiteSpace(dir) ? "(未设置目录)" : dir)
+			+ "\n已禁止回退成别的后端的包去覆盖它（那等于换掉你的安装）；本次不更新。\n\n"
+			+ "等上游出这个后端的包，或在「Llama 后端」里手动换成你想装的后端后用「＋ 安装新变体」另装一份"
+			+ "（不要直接覆盖现有目录）。";
+	}
+
+	/// <summary>
+	/// 与 v 指向同一目录（realpath）的**其它**变体名。
+	/// 2026-12-06 回移 Linux main.py:1566-1585 _dir_shared_with：同一目录被多个变体登记时，
+	/// 「更新变体 A」实际把 B、C 的程序也一起换了——落盘前必须点明并拒绝，不替用户猜哪个才是要更新的。
+	/// Windows 路径大小写不敏感，realpath 用 Path.GetFullPath 归一（含尾部分隔符与 \.\ 段）。
+	/// </summary>
+	public static List<string> VariantsSharingDir(List<Models.LlamaVariant>? variants, Models.LlamaVariant? self, string dir)
+	{
+		List<string> outNames = new List<string>();
+		string p = Toolchain.NormalizeDir(dir);
+		if (p.Length == 0 || variants == null)
+		{
+			return outNames;
+		}
+		string? rp = RealPath(p);
+		if (rp == null)
+		{
+			return outNames;
+		}
+		foreach (Models.LlamaVariant x in variants)
+		{
+			if (ReferenceEquals(x, self))
+			{
+				continue;
+			}
+			string xd = Toolchain.NormalizeDir(x.Dir);
+			if (xd.Length == 0)
+			{
+				continue;
+			}
+			string? xr = RealPath(xd);
+			if (xr != null && string.Equals(xr, rp, StringComparison.OrdinalIgnoreCase))
+			{
+				outNames.Add(string.IsNullOrWhiteSpace(x.Name) ? "?" : x.Name);
+			}
+		}
+		return outNames;
+	}
+
+	/// <summary>Path.GetFullPath 的安全包装（非法/超长路径返回 null）。</summary>
+	private static string? RealPath(string p)
+	{
+		try
+		{
+			return Path.GetFullPath(p.TrimEnd('\\', '/'));
+		}
+		catch
+		{
+			return null;
+		}
 	}
 
 	/// <summary>运行 llama-server --version，解析 build 号（如 10605）。失败返回 null。</summary>
@@ -343,15 +435,31 @@ public static class UpdateService
 	///  - 真正含预编译二进制的 release 是 bNNNNN（GitHub 标记为 prerelease）。
 	/// 因此优先读 stable release 的 nightly-tag.txt → 定位稳定构建资产；
 	/// 失败时回退扫描最近 releases 列表取最新 bNNNNN（滚动构建）。
+	/// 非严格入口（安装新变体等「目录里还没有既定后端」的场景）：允许 BackendChoice 的回退链。
 	/// </summary>
 	public static LlamaReleaseInfo? FetchLatestLlamaRelease(string repo = "ggml-org/llama.cpp", string backend = "vulkan", int? localBuild = null, string expectedPrefix = null)
 	{
+		bool _unused;
+		return FetchLatestLlamaRelease(repo, backend, localBuild, expectedPrefix, false, out _unused);
+	}
+
+	/// <summary>
+	/// 严格取包入口（2026-12-05 Linux 真机事故回移，2026-12-06 双端审查）：目标目录里已经装了 X 后端
+	/// （DetectBackend 探得到）时，检查更新/更新只能按 X 取包——上游那版没有 X 的预编译包就判定「不更新」，
+	/// 绝不回退成别的后端的包去整目录覆盖（ROCm 安装被 Vulkan 包换掉即此事故）。
+	/// strictBackendMiss：true = release 查到了、但该后端没有可用资产（与网络不通区分开，调用方据此给专门文案）。
+	/// </summary>
+	public static LlamaReleaseInfo? FetchLatestLlamaRelease(string repo, string backend, int? localBuild, string expectedPrefix, bool strictBackend, out bool strictBackendMiss)
+	{
+		strictBackendMiss = false;
+		bool releasesSeen = false;
 		// 1) 稳定版：latest release 里读 nightly-tag.txt
 		try
 		{
 			string? latestJson = HttpGetRace($"https://api.github.com/repos/{repo}/releases/latest", 10);
 			if (latestJson != null)
 			{
+				releasesSeen = true;
 				using (JsonDocument doc = JsonDocument.Parse(latestJson))
 				{
 					JsonElement root = doc.RootElement;
@@ -362,7 +470,7 @@ public static class UpdateService
 					if (localBuild.HasValue && tagBuildEarly.HasValue && tagBuildEarly.Value > localBuild.Value
 						&& PrefixOk(stableTag, expectedPrefix))
 					{
-						LlamaReleaseInfo? ri = BuildFromReleaseJson(root, tagBuildEarly.Value, backend);
+						LlamaReleaseInfo? ri = BuildFromReleaseJson(root, tagBuildEarly.Value, backend, strictBackend);
 						if (ri != null)
 						{
 							ri.StableVersion = stableTag;
@@ -389,7 +497,7 @@ public static class UpdateService
 						int? build = ParseBuildFromTag(content.Trim());
 						if (build != null && PrefixOk(content.Trim(), expectedPrefix))
 						{
-							LlamaReleaseInfo? ri = FetchBuildRelease(build.Value, repo, backend);
+							LlamaReleaseInfo? ri = FetchBuildRelease(build.Value, repo, backend, strictBackend);
 							if (ri != null)
 							{
 								ri.StableVersion = stableTag;
@@ -402,7 +510,7 @@ public static class UpdateService
 					int? tagBuild = ParseBuildFromTag(stableTag);
 					if (tagBuild != null && PrefixOk(stableTag, expectedPrefix))
 					{
-						LlamaReleaseInfo? ri = BuildFromReleaseJson(root, tagBuild.Value, backend);
+						LlamaReleaseInfo? ri = BuildFromReleaseJson(root, tagBuild.Value, backend, strictBackend);
 						if (ri != null)
 						{
 							ri.StableVersion = stableTag;
@@ -423,6 +531,7 @@ public static class UpdateService
 			string? listJson = HttpGetRace($"https://api.github.com/repos/{repo}/releases?per_page=20", 10);
 			if (listJson != null)
 			{
+				releasesSeen = true;
 				using (JsonDocument doc = JsonDocument.Parse(listJson))
 				{
 					foreach (JsonElement r in doc.RootElement.EnumerateArray())
@@ -442,7 +551,7 @@ public static class UpdateService
 						{
 							continue;
 						}
-						LlamaReleaseInfo? ri = BuildFromReleaseJson(r, build.Value, backend);
+						LlamaReleaseInfo? ri = BuildFromReleaseJson(r, build.Value, backend, strictBackend);
 						if (ri != null)
 						{
 							ri.ForkPrefix = ForkPrefixOfTag(tag) ?? "";
@@ -455,6 +564,8 @@ public static class UpdateService
 		catch
 		{
 		}
+		// 严格模式且 release 确实查到了(网络是通的) → 缺的就是这个后端的包, 告诉调用方别报"网络不通"
+		strictBackendMiss = strictBackend && releasesSeen;
 		return null;
 	}
 
@@ -478,8 +589,9 @@ public static class UpdateService
 		return p2 != null && string.Equals(p2, expectedPrefix, StringComparison.OrdinalIgnoreCase);
 	}
 
-	/// <summary>按 bNNNNN 标签拉取对应 release 并解析 Windows 预编译资产。</summary>
-	private static LlamaReleaseInfo? FetchBuildRelease(int build, string repo, string backend = "vulkan", string expectedPrefix = null)
+	/// <summary>按 bNNNNN 标签拉取对应 release 并解析 Windows 预编译资产。
+	/// strictBackend=true 时只按该后端取包（无跨后端回退），见 BuildFromReleaseJson。</summary>
+	private static LlamaReleaseInfo? FetchBuildRelease(int build, string repo, string backend = "vulkan", bool strictBackend = false, string expectedPrefix = null)
 	{
 		// nightly-tag 链给的 build 对应官方 bNNNNN 形态 tag; fork 仓库 nightly 内容也应是
 		// PrefixOk 已验证过的形态——按期望前缀拼 tag 名
@@ -491,7 +603,7 @@ public static class UpdateService
 		}
 		using (JsonDocument doc = JsonDocument.Parse(json))
 		{
-			LlamaReleaseInfo? ri = BuildFromReleaseJson(doc.RootElement, build, backend);
+			LlamaReleaseInfo? ri = BuildFromReleaseJson(doc.RootElement, build, backend, strictBackend);
 			if (ri != null)
 			{
 				ri.ForkPrefix = ForkPrefixOfTag(ri.Tag) ?? expectedPrefix ?? "";
@@ -500,7 +612,7 @@ public static class UpdateService
 		}
 	}
 
-	private static LlamaReleaseInfo? BuildFromReleaseJson(JsonElement release, int build, string backend = "vulkan")
+	private static LlamaReleaseInfo? BuildFromReleaseJson(JsonElement release, int build, string backend = "vulkan", bool strictBackend = false)
 	{
 		string tag = release.TryGetProperty("tag_name", out JsonElement te) ? te.GetString() ?? ("b" + build) : ("b" + build);
 		// 收集全部 Windows x64 预编译主包候选（排除 cudart 纯运行库与 arm64）
@@ -542,15 +654,27 @@ public static class UpdateService
 		}
 		// 按后端挑预编译包: CUDA 取版本号最高的 cuda-X.Y-x64; 其余按 BackendChoice 的 token 链逐级回退。
 		// 后端可以是方案里显式选的(自动/vulkan/rocm/cuda/sycl), 也可以是按显卡厂商自动探测的。
+		// 2026-12-06 回移 Linux 的 strict 闸门（2026-12-05 真机事故）: 目标目录里已经装了某后端时
+		// (strictBackend=true, 由 DetectedUpdateBackend 探测决定), 链换成 BackendChoice.StrictTokens
+		// ——只有该后端自己的 token, 没有 vulkan/cpu 这些跨后端回退, 下面的 cands[0] 兜底也必须跳过。
+		// 否则「装的是 ROCm、自动后端是 vulkan」的目录会被 Vulkan 包整目录覆盖（等于换掉用户的安装）。
 		(string name, string url, string digest)? chosen = (backend == "cuda") ? PickCudaAsset(cands) : null;
-		string[] chain = BackendChoice.FallbackTokens(backend);
+		string[] chain = strictBackend ? BackendChoice.StrictTokens(backend) : BackendChoice.FallbackTokens(backend);
 		for (int ci = 0; ci < chain.Length && chosen == null; ci++)
 		{
 			chosen = PickAsset(cands, chain[ci]);
 		}
-		chosen ??= cands.Count > 0 ? cands[0] : null;
+		if (!strictBackend)
+		{
+			chosen ??= cands.Count > 0 ? cands[0] : null;
+		}
 		if (chosen == null)
 		{
+			if (strictBackend)
+			{
+				AppLog.WriteError($"UpdateService.BuildFromReleaseJson: 严格模式(tag={tag}, 后端={backend})在该 release 的 "
+					+ cands.Count + " 个 win-x64 候选里没有该后端的预编译包, 已按闸门拒绝回退成别的后端");
+			}
 			return null;
 		}
 		// SYCL 基包配对（2026-11-29 prism 事故层5）: 官方 win-sycl 包只含 SYCL 后端+运行库，
