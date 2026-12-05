@@ -573,6 +573,11 @@ def api_do_update(body):
     if which == "llama":
         d = (body.get("dir") or "").strip().strip('"')
         return {"job": run_job("llama-update", lambda jl: updates.llama_update(d, HUB.log, jl))}
+    # DSH 运行中拒绝(2026-12-06 OCR 审查 High-2): 普通分支是 git pull, 快照分支是
+    # reset --hard —— 后者会把 DSH 正在读写、并已被忽略文件覆盖闸放行的源码树从脚下
+    # 换掉。dsh/restore 的 dsh_running 闸同口径。
+    if DSH.running or DSH.status.startswith("running") or DSH.rebuild_running():
+        return {"ok": False, "error": "DSH 运行中，请先停止再更新。", "code": "dsh_running"}
     d = (body.get("dir") or "").strip().strip('"')
     ok, msg = updates.dsh_pull(d, HUB.log)
     return {"ok": ok, "msg": msg}
@@ -1891,10 +1896,12 @@ def _dsh_web_ready_probe(timeout=1.2):
 _dsh_probe_lock = threading.Lock()
 _dsh_probe_pid = None        # 在飞的身份探针 pid(单飞: 一次只发一个, 结论没回来不再发)
 _dsh_probe_rejected = set()  # retake 分支里被身份判定拒绝过的 pid 不再反复探针(每个新 pid 只判一次)
+_dsh_probe_rejected_for = None  # 集合归属的 tracked.pid; 跟踪对象变化即整体作废(见 _live_takeover_dsh)
 _last_external_dsh_pid = None  # adopt 分支: 同一 pid 的探针结论已按当时身份处理过
 
 
 def _live_takeover_dsh(retake_phase):
+    global _dsh_probe_rejected_for
     """DSH 活体接管对账。
 
     retake_phase=True 查「跟踪对象活着但端口已换人」(DSH 内自主重启/自更新);
@@ -1914,6 +1921,11 @@ def _live_takeover_dsh(retake_phase):
         tracked = DSH.tracker
         if tracked is None or not DSH.running:
             return
+        if tracked.pid != _dsh_probe_rejected_for:
+            # 跟踪对象换了人(收编/重接/停止后新起): 旧 pid 的"身份未确认"结论作废 ——
+            # 集合不清的话, 新跟踪期里同名/复用 pid 的探针会被旧结论永久跳过
+            _dsh_probe_rejected.clear()
+            _dsh_probe_rejected_for = tracked.pid
         if owner == tracked.pid or owner in _dsh_probe_rejected:
             return  # 同 pid 不动; 已被身份判定拒绝过的 pid 不再反复探针
         _probe_dsh_background(owner, tracked.pid)
@@ -2185,19 +2197,18 @@ class Handler(BaseHTTPRequestHandler):
     # 除 ping/status 外一律要 token: GET 不鉴权等于把运行日志与任务输出降级成"本机任意页面可读"
     # —— POST 面当初就是因为同样的问题才加上 X-Auth 的。
     _GET_API = ("logs", "job", "monitor", "preview", "profiles", "breaker", "llama/raw", "node/status",
-                "dsh/status", "diag", "snapshot")
+                "dsh/status", "diag", "snapshot", "status")
 
     def _api_get(self, key):
         if key == "ping":
             # 探活/端口发现, 免 token(与 Windows 侧 ping 同口径)。cli 字段给 Linux 版用法。
             return self._send(200, {"ok": True, "app": "llamadsh-launcher-linux",
                                     "cli": "llamadsh-cli help  (或 python3 main.py cli help)"})
-        if key == "status":
-            # GET /api/status: 供客户端自举探测与轻量轮询使用(客户端 _probe 走 GET, 不带 token)
-            try:
-                return self._send(200, api_status({}))
-            except Exception as ex:
-                return self._send(500, {"ok": False, "error": str(ex)})
+        if key == "probe":
+            # 瘦探测端点(免 token, 不透露任何状态): 只答"服务在不在"。以前客户端/托盘的
+            # 存活探测直接 GET /api/status(免 token), 而 status 从 1.4.6 起还带 lan_ip/
+            # 熔断阈值/方案名 —— 本机任意进程可无凭证枚举。探测语义只需要"有没有应答"。
+            return self._send(200, {"ok": True})
         if key not in self._GET_API:
             return self._send(404, {"ok": False, "error": "unknown api: " + key})
         if (self.headers.get("X-Auth") or "") != API_TOKEN:

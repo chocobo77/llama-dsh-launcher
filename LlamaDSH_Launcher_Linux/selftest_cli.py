@@ -69,6 +69,10 @@ class Fake(BaseHTTPRequestHandler):
             return self._send(500, {"ok": False, "error": "internal"})
         if path == "/api/notjson":
             return self._send(200, b"<html>oops</html>", "text/html")
+        if path == "/api/profiles" and self.command == "GET":
+            # cli save 要先 GET profiles 组装 config(save 现在是两段式, OCR 审查 Med-5)
+            return self._send(200, {"ok": True, "path": path, "current": "fast",
+                                    "names": ["fast"], "configs": {"fast": {"DshDir": "/d"}}})
         if path == "/api/echo" and self.command == "POST":
             return self._send(200, {"ok": True, "got": body, "path": path})
         code = Fake.status_override.get(path)
@@ -188,7 +192,10 @@ def main():
             (["light"], "POST", "/api/lightweight", {"toggle": True}),
             (["light", "on"], "POST", "/api/lightweight", {"on": True}),
             (["light", "off"], "POST", "/api/lightweight", {"on": False}),
-            (["save"], "POST", "/api/config/save", None),
+            # save 是两段式: GET profiles 组装 {"config": 整份配置} → POST config/save
+            (["save"], "POST", "/api/config/save",
+             {"config": {"Profiles": {"fast": {"DshDir": "/d"}}, "CurrentProfile": "fast"},
+              "note": "cli save"}),
             (["quit"], "POST", "/api/quit", {"stop_services": True}),
             (["quit", "--no-stop"], "POST", "/api/quit", {"stop_services": False}),
             (["api", "GET", "/api/status"], "GET", "/api/status", None),
@@ -211,7 +218,7 @@ def main():
                 check("%s → 请求体 %s" % (label, json.dumps(body, ensure_ascii=False)),
                       got == [body], json.dumps(got, ensure_ascii=False))
             check("%s → 响应 JSON 原样透出" % label,
-                  out.get("ok") is True and out.get("path").split("?")[0] == path.split("?")[0], str(out))
+                  out.get("ok") is True and (out.get("path") or "").split("?")[0] == path.split("?")[0], str(out))
 
         Fake.seen = []
         run(["logs", "300"], home=home_up)

@@ -598,7 +598,11 @@ def _enumerate_rename_scan_files(plugin_dir, max_files=_RENAME_SCAN_MAX_FILES):
     if len(files) < max_files:
         files += code_files[:max_files - len(files)]
     capped = len(files) < len(preset_decl) + len(code_files)
-    return files, capped, oversized
+    # 缺口按类分开报(OCR 审查 Med-6): yaml 被截断 = 可能漏阻断级 Error, 与只漏代码文件
+    # 的严重度不同, 告警要能区分。
+    skipped_yaml = max(0, len(preset_decl) - len([f for f in files if f in preset_decl[:max_files]]))
+    skipped_code = (len(preset_decl) + len(code_files)) - len(files)
+    return files, capped, oversized, {"yaml": skipped_yaml, "code": skipped_code}
 
 
 def _audit_preset_renames(dsh_dir, plugins, it, fixables):
@@ -627,7 +631,7 @@ def _audit_preset_renames(dsh_dir, plugins, it, fixables):
         for row in plugins:
             if not row.get("installed") or not row.get("dir") or not os.path.isdir(row["dir"]):
                 continue
-            files, capped, oversized = _enumerate_rename_scan_files(row["dir"])
+            files, capped, oversized, _skipped = _enumerate_rename_scan_files(row["dir"])
             oversized_total += oversized
             if capped and row["name"] not in capped_names:
                 capped_names.append(row["name"])
@@ -674,7 +678,9 @@ def _audit_preset_renames(dsh_dir, plugins, it, fixables):
                        "(注释与文档文字里的旧名不算)" % old_token)
     if capped_names:
         it("warn", "改名引用扫描封顶(%d 文件/插件, preset 声明已优先纳入): %s —— "
-                   "仍可能有未覆盖的文件" % (_RENAME_SCAN_MAX_FILES, "、".join(capped_names[:6])))
+                   "仍可能有未覆盖的文件(本插件跳过: yaml %d 个 / 代码 %d 个)"
+                   % (_RENAME_SCAN_MAX_FILES, "、".join(capped_names[:6]), _skipped.get("yaml", 0),
+                      _skipped.get("code", 0)))
     if oversized_total:
         it("warn", "改名引用扫描跳过 >8MB 文本文件 %d 个" % oversized_total)
     if total:

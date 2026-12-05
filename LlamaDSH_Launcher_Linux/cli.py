@@ -46,7 +46,8 @@ HELP = """llamadsh-cli <命令>  (或 python3 main.py cli <命令> / python3 cli
   token | url            本地读取接口端口/token(供 curl 用)
   api GET|POST /api/x [json]  任意端点逃生舱
 
-curl 示例: curl -H "X-Auth: <cli token 输出的 token>" http://127.0.0.1:8788/api/status"""
+curl 示例: curl -H "X-Auth: <cli token 输出的 token>" http://127.0.0.1:8788/api/status
+(免鉴权的只有 GET /api/probe 与 /api/ping, 只答"服务在不在", 不回状态)"""
 
 
 # ------------------------------------------------------------------ 输出 --
@@ -224,7 +225,10 @@ def try_parse(argv):
             return method, path, body, "raw 仅支持 slots|props|health"
         return method, "llama/raw?path=" + sub, body, ""
     if cmd == "save":
-        return "POST", "config/save", body, ""
+        # 空 body 会被服务端拒绝(Linux 的 config/save 必须带 config 对象, 与 Windows 的
+        # "空 body=保存当前界面配置"语义不同)。这里自己组装: GET profiles 取 current 方案,
+        # 包成 {"config": <整份配置>} 再发 —— 与 CLI 只读服务状态、不持 UI 状态的定位一致。
+        return "__save__", "", body, ""
     if cmd == "quit":
         stop = not any(a.lower() == "--no-stop" for a in rest)
         return "POST", "quit", '{"stop_services":%s}' % ("true" if stop else "false"), ""
@@ -318,6 +322,19 @@ def cli_main(argv, timeout=None):
     method, path, body, err = try_parse(argv)
     if err:
         return _fail(err)
+    if method == "__save__":
+        st, txt = _raw("GET", cfg["base"] + "profiles", cfg["token"], min(PING_TIMEOUT, timeout))
+        if st != 200:
+            return _emit({"ok": False, "error": "取当前方案失败(HTTP %s): %s" % (st, txt[:200])}, 1)
+        try:
+            doc = json.loads(txt)
+        except ValueError:
+            return _emit({"ok": False, "error": "profiles 响应不是 JSON"}, 1)
+        config = {"Profiles": doc.get("configs") or {}, "CurrentProfile": doc.get("current") or ""}
+        if not config["CurrentProfile"] or not config["Profiles"]:
+            return _emit({"ok": False, "error": "服务端没有可保存的方案"}, 1)
+        method, path, body = "POST", "config/save", json.dumps(
+            {"config": config, "note": "cli save"}, ensure_ascii=False)
     if cmd == "window":
         # Linux 版没有原生窗口: 界面是浏览器标签页(或托盘拉起的 GTK 窗), 启动器不持有可 show/hide
         # 的句柄。不发请求、不假装成功。
@@ -338,6 +355,29 @@ def cli_main(argv, timeout=None):
                                             % cfg["port"],
                       "url": url, "hint": "启动器是否在跑? 见 " + cfg["config"]}, 2)
     return call(method, url, body, cfg["token"], timeout)
+
+
+def _raw(method, url, token, timeout):
+    """不走 _emit 的原始请求(cli save 组装 body 用): 返回 (status, text)。"""
+    data = None
+    headers = {}
+    if method != "GET":
+        data = (body or "{}").encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["X-Auth"] = token
+    headers["Host"] = "127.0.0.1"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as ex:
+        try:
+            return ex.code, ex.read().decode("utf-8", "replace")
+        except Exception:
+            return ex.code, ""
+    except Exception as ex:
+        return 0, str(ex)
 
 
 def probe(url, token, timeout):

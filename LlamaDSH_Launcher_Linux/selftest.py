@@ -6086,6 +6086,49 @@ check("修剪实现: _prune_stale_mirrors 按 refs/heads 对账删陈旧镜像 r
 check("前端: 指上游成功后的复查把当前目录传入(checkUpdateDsh(dir)), 不再重读输入框(弹窗开着时用户可能改了框)",
       "return checkUpdateDsh(dir);" in _js41, "")
 
+# 42. OCR 委托审查(2026-12-06)的六项修复回归。
+_app42 = io.open("main.py", encoding="utf-8").read()
+# 42.1 High-1: GET /api/status 收进鉴权, 探测走瘦 /api/probe
+check("GET /api/status 必须带 token(status 从 1.4.6 起带 lan_ip/熔断/方案名, 免 token = 本机任意进程可枚举)",
+      '"dsh/status", "diag", "snapshot", "status")' in _app42, "")
+check("免鉴权的只有瘦探测 /api/probe(只答 ok, 不回任何状态字段)",
+      'if key == "probe":' in _app42
+      and 'return self._send(200, {"ok": True})' in _app42
+      and '"dsh/status", "diag", "snapshot", "status")' in _app42, "")
+_cl42 = io.open("client.py", encoding="utf-8").read()
+_tr42 = io.open("tray.py", encoding="utf-8").read()
+check("client._probe 与托盘的存活探测改打 /api/probe; 读状态的两处带 X-Auth",
+      'url + "/api/probe"' in _cl42
+      and _tr42.count("api/probe") == 2
+      and _tr42.count('headers={"X-Auth": _api_token()})') >= 2
+      and 'urlopen(self.base_url + "/api/status"' not in _tr42
+      and 'urlopen("http://127.0.0.1:%d/api/status"' not in _tr42, "")
+# 42.2 High-2: update/do 对 DSH 运行中拒绝
+_b42 = main._body_shape_error  # noqa
+_old_dsh_st42 = main.DSH.status
+main.DSH.status = "running"
+try:
+    _r42 = main.api_do_update({"target": "dsh", "dir": "/tmp"})
+finally:
+    main.DSH.status = _old_dsh_st42
+check("update/do: DSH 运行中必须拒绝并带 code=dsh_running(快照分支是 reset --hard, 运行中换树 = 毁运行中服务)",
+      _r42.get("code") == "dsh_running" and "job" not in _r42 and _r42.get("ok") is False, str(_r42)[:160])
+# 42.3 Med-3: 拒绝集合归属 tracked.pid, 跟踪对象变化即失效
+check("接管拒绝集合: tracked.pid 变化即整体作废(否则新跟踪期里同名/复用 pid 被旧结论永久跳过)",
+      "_dsh_probe_rejected_for" in _app42 and "_dsh_probe_rejected.clear()" in _app42, "")
+# 42.4 Med-4: tmp_pack 名单按线程隔离
+_up42 = io.open("updates.py", encoding="utf-8").read()
+check("抓取名单按线程隔离(ThreadingHTTPServer 下并发 check 互相覆盖单例名单)",
+      "_pack_scan_tls = threading.local()" in _up42 and "def _pack_scan()" in _up42
+      and "_PackScan()" not in _up42, "")
+check("反向对照: 名单快照-清理仍成对(超时清理用同一线程的 before)",
+      "_pack_scan_snapshot(cwd)" in _up42 and "now - _pack_scan().before" in _up42, "")
+# 42.5 Med-5: cli save 两段式(先 GET profiles 组装 config 再 POST)
+_clisrc42 = io.open("cli.py", encoding="utf-8").read()
+check("cli save: 组装 {config} 再发(空 body 会被服务端拒绝, 与 Windows 空 body 语义不同)",
+      '"__save__"' in _clisrc42 and '"config/save"' in _clisrc42
+      and '"profiles"' in _clisrc42, "")
+
 shutil.rmtree(_SELFTEST_HOME, ignore_errors=True)
 shutil.rmtree(_tmp, ignore_errors=True)
 

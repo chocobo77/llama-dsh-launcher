@@ -111,7 +111,9 @@ class TrayIcon:
 
         def worker():
             try:
-                with urllib.request.urlopen(self.base_url + "/api/status", timeout=1.5) as r:
+                req = urllib.request.Request(self.base_url + "/api/status",
+                                             headers={"X-Auth": _api_token()})
+                with urllib.request.urlopen(req, timeout=1.5) as r:
                     on = bool((json.loads(r.read().decode("utf-8", "replace")) or {})
                               .get("lightweight"))
             except Exception:
@@ -343,7 +345,9 @@ class TrayIcon:
     def _service_pids(self):
         """当前在跑的 llama.cpp / DSH 进程 PID(退出后复核用)。"""
         try:
-            with urllib.request.urlopen(self.base_url + "/api/status", timeout=3) as r:
+            req = urllib.request.Request(self.base_url + "/api/status",
+                                         headers={"X-Auth": _api_token()})
+            with urllib.request.urlopen(req, timeout=3) as r:
                 st = json.loads(r.read().decode("utf-8", "replace"))
             return [p for p in ((st.get("llama") or {}).get("pid"),
                                 (st.get("dsh") or {}).get("pid")) if p]
@@ -357,7 +361,7 @@ class TrayIcon:
         没了, 于是跳过兜底, 结果就是"托盘消失了但 llama 还在跑"。
         """
         try:
-            with urllib.request.urlopen(self.base_url + "/api/status", timeout=1.5) as r:
+            with urllib.request.urlopen(self.base_url + "/api/probe", timeout=1.5) as r:
                 json.loads(r.read().decode("utf-8", "replace"))
             return True
         except Exception:
@@ -690,7 +694,7 @@ def _spawn_window(base_url):
 def ensure_server(port):
     def probe(p):
         try:
-            with urllib.request.urlopen("http://127.0.0.1:%d/api/status" % p, timeout=1.5) as r:
+            with urllib.request.urlopen("http://127.0.0.1:%d/api/probe" % p, timeout=1.5) as r:
                 json.loads(r.read().decode("utf-8", "replace"))
             return True
         except Exception:

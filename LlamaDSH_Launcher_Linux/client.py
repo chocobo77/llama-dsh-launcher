@@ -52,8 +52,10 @@ def _server_url(port):
 
 
 def _probe(url, timeout=1.5):
+    """存活探测: 打免鉴权的 /api/probe(瘦, 只答 ok)。别拿 /api/status 探测 ——
+    它带 token 才有响应(1.4.6 起), 探测语义只需要"服务在不在"。"""
     try:
-        with urllib.request.urlopen(url + "/api/status", timeout=timeout) as r:
+        with urllib.request.urlopen(url + "/api/probe", timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8", "replace"))
     except Exception:
         return None

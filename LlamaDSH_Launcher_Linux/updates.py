@@ -16,6 +16,7 @@ import zipfile
 import shutil
 import signal
 import subprocess
+import threading
 
 
 import procman
@@ -509,22 +510,27 @@ def _pack_dir(cwd):
     return os.path.join(cwd, ".git", "objects", "pack")
 
 
-class _PackScan:
-    """启动抓取前登记 tmp_pack_* 名单, 超时清理时只删名单之外新增的。"""
-
-    def __init__(self):
-        self.cwd = ""
-        self.before = set()
-
-    def snapshot(self):
-        try:
-            self.before = {f for f in os.listdir(_pack_dir(self.cwd))
-                           if f.startswith("tmp_pack_")}
-        except OSError:
-            self.before = set()
+# 抓取前登记 tmp_pack_* 名单, 超时清理时只删名单之外新增的。
+# 名单按线程隔离(2026-12-06 OCR 审查 Med-4): ThreadingHTTPServer 下两个并发的
+# update/check 会互相覆盖模块级单例的 before 名单, 清理精度退化。每条请求线程持自己的名单。
+_pack_scan_tls = threading.local()
 
 
-_pack_scan = _PackScan()     # 名单登记/超时清理共用同一实例(由 _git_fetch_budget 独占使用)
+def _pack_scan():
+    tls = _pack_scan_tls
+    if not hasattr(tls, "before"):
+        tls.before = set()
+        tls.cwd = ""
+    return tls
+
+
+def _pack_scan_snapshot(cwd):
+    scan = _pack_scan()
+    scan.cwd = cwd
+    try:
+        scan.before = {f for f in os.listdir(_pack_dir(cwd)) if f.startswith("tmp_pack_")}
+    except OSError:
+        scan.before = set()
 
 
 def _git_fetch_budget(args, cwd, timeout):
@@ -534,8 +540,7 @@ def _git_fetch_budget(args, cwd, timeout):
     孤儿继续往 .git/objects/pack/tmp_pack_* 里写(2026-12-05 实测: 父进程死了 index-pack 还在跑),
     既占带宽又留几十 MB 的半截包。所以开独立进程组, 超时 killpg, 再清掉本次留下的 tmp_pack。
     """
-    _pack_scan.cwd = cwd
-    _pack_scan.snapshot()
+    _pack_scan_snapshot(cwd)
     p = subprocess.Popen(["git"] + list(args), cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          text=True, start_new_session=True)
     timed_out = False
@@ -556,7 +561,7 @@ def _git_fetch_budget(args, cwd, timeout):
         # 个 git(用户自己的 pull/clone, 或启动器自己的镜像抓取)正在写的半截包一并 unlink
         try:
             now = {f for f in os.listdir(_pack_dir(cwd)) if f.startswith("tmp_pack_")}
-            for f in sorted(now - _pack_scan.before):
+            for f in sorted(now - _pack_scan().before):
                 try:
                     os.remove(os.path.join(_pack_dir(cwd), f))
                 except OSError:
