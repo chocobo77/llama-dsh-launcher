@@ -583,8 +583,32 @@ def api_check_update(body):
 def api_do_update(body):
     which = body.get("target")
     if which == "llama":
+        # 旁路收口(2026-12-06 双端审查): 旧实现直接 updates.llama_update(dir)——没有变体上下文,
+        # strict_backend 默认 False、不过登记矛盾/共用目录/git checkout/外部目录四闸,
+        # 手工调 API 就能把"已装 ROCm"的目录用 Vulkan 包覆盖(正是 12-05 修过的事故形态)。
+        # 现按目录反查当前方案的登记变体, 命中则整体委托 variants/update(同一套闸+strict 同源)。
         d = (body.get("dir") or "").strip().strip('"')
-        return {"job": run_job("llama-update", lambda jl: updates.llama_update(d, HUB.log, jl))}
+        _, prof = current_profile()
+        hit = ""
+        try:
+            rp = os.path.realpath(d) if d else ""
+        except OSError:
+            rp = ""
+        if rp:
+            for x in prof.get("LlamaVariants") or []:
+                xd = (x.get("Dir") or "").strip()
+                try:
+                    if xd and os.path.realpath(xd) == rp:
+                        hit = x.get("Name") or ""
+                        break
+                except OSError:
+                    continue
+        if not hit:
+            return {"ok": False, "error": "该目录未登记为当前方案的 llama 变体: %s\n"
+                                          "llama 更新现在只按变体走(后端按目录里实际装的锁定, 禁止跨后端覆盖):\n"
+                                          "先在「🗂 管理引擎版本」把目录登记(＋ 添加已安装), 再按变体「更新」。"
+                                          % (d or "(未填)")}
+        return api_toolchain_update({"name": hit})
     # DSH 运行中拒绝(2026-12-06 OCR 审查 High-2): 普通分支是 git pull, 快照分支是
     # reset --hard —— 后者会把 DSH 正在读写、并已被忽略文件覆盖闸放行的源码树从脚下
     # 换掉。dsh/restore 的 dsh_running 闸同口径。
@@ -1422,6 +1446,10 @@ def api_toolchain_switch(body):
 def api_toolchain_remove(body):
     name = body.get("name") or ""
     _, prof = current_profile()
+    # running 守卫(2026-12-06 双端审查): switch/add_installed/install/update 都有, 唯独 remove 漏了——
+    # 运行中删掉激活变体, 下面把 LlamaDir 当场切到列表第一项, 配置与脚下进程指向脱节
+    if LLAMA.running:
+        return {"error": "Llama 服务运行中,请先停止再移除变体"}
     vs = prof.get("LlamaVariants") or []
     if len(vs) <= 1:
         return {"error": "至少保留一个变体(只移除列表项,不删磁盘文件)"}
@@ -1462,6 +1490,13 @@ def api_toolchain_install(body):
         _pr_repo = toolchain.parse_repo_input(repo_input) or ""
     if toolchain.registration_conflict(name, _pr_repo):
         return {"error": toolchain.conflict_msg(name)}
+    # 拒默认覆盖(2026-12-06 双端审查): 「安装新变体」是指向新目录装一份; 指到已有
+    # llama-server 的目录=拿新包静默换后端/换来源(toolchain 层只打警告, lineage_check
+    # 对没记 TagPrefix 的目录还会放行)。要更新已有安装走变体「更新」(后端锁定)。
+    if dir_ and toolchain.find_llama_server_exe(dir_):
+        return {"error": "该目录已含 llama-server,「安装新变体」不会覆盖它: %s\n"
+                         "更新已有安装请在变体上点「更新」(按目录里实际装的后端取包);\n"
+                         "已有目录想另立登记请用「＋ 添加已安装」。" % dir_}
     def job(jl):
         ok, msg = toolchain.install_variant(prof, repo_input, name, dir_, jl)
         if ok:

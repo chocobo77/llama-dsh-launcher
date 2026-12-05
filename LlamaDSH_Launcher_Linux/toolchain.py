@@ -1137,11 +1137,17 @@ def _migrate_extras(old_dir, new_dir):
 
     迁回失败时**不能**删 old_dir: 警告让用户去那儿找回文件, 紧接着的 rmtree 就把刚说
     要保留的东西删了(以前正是这个顺序)。
+
+    引擎产物(.so 家族)不迁(2026-12-06 真机坐实): 旧包按新包没有的 soname 命名的库
+    (如 libggml-base.so.0.28.0, 新包只发 .so.1.2.0)也符合"新目录里没有", 曾被当用户文件
+    迁回, 旧版本化库随每次更新**永久累积**。用户自己的文件(模型/配置)不是 .so 命名。
     """
     try:
         for entry in os.listdir(old_dir):
             dst = os.path.join(new_dir, entry)
             if not os.path.exists(dst):
+                if entry.endswith(".so") or ".so." in entry:
+                    continue          # 旧构建的引擎库残留: 随 .old 目录一并删, 不迁回
                 shutil.move(os.path.join(old_dir, entry), dst)
     except OSError as mv_ex:
         keep = os.path.isdir(old_dir)

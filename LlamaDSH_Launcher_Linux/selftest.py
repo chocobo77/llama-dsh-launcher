@@ -6682,6 +6682,64 @@ try:
 finally:
     r46l._stop_file_tail()
 
+# 47. llama 版本管理双端审查收口(2026-12-06): remove running 闸 / update-do 旁路 /
+#     install 拒覆盖 / _migrate_extras 不迁旧 .so —— 全部行为级, 不是源码字符串对照。
+# 47.1 remove 的 running 守卫(switch/add_installed/install/update 都有, 唯独它漏过)
+_real_proc47 = main.LLAMA.proc
+main.LLAMA.proc = types.SimpleNamespace(poll=lambda: None)   # running 是 proc 派生只读 property
+try:
+    _r47a = main.api_toolchain_remove({"name": "任何变体"})
+finally:
+    main.LLAMA.proc = _real_proc47
+check("variants/remove 运行中拒绝(六端点守卫齐, 防配置在脚下切换)",
+      "运行中" in str(_r47a.get("error", "")), str(_r47a)[:160])
+
+# 47.2 update/do target:llama 旁路收口: 未登记目录拒绝; 已登记→委托 variants/update
+_r47b = main.api_do_update({"target": "llama", "dir": os.path.join(_tmp, "未登记目录47")})
+check("update/do llama: 未登记目录拒绝(不再直调 llama_update 裸路径)",
+      _r47b.get("ok") is False and "未登记" in str(_r47b.get("error", "")), str(_r47b)[:160])
+_reg47 = os.path.join(_tmp, "reg47")
+_real_cp47, _real_upd47 = main.current_profile, main.api_toolchain_update
+main.current_profile = lambda: ("x", {"LlamaVariants": [{"Name": "V47", "Dir": _reg47}]})
+main.api_toolchain_update = lambda body: {"delegated": body.get("name")}
+try:
+    _r47c = main.api_do_update({"target": "llama", "dir": _reg47})
+    _r47d = main.api_do_update({"target": "llama", "dir": _reg47 + os.sep})   # 尾分隔符不影响 realpath
+finally:
+    main.current_profile, main.api_toolchain_update = _real_cp47, _real_upd47
+check("update/do llama: 已登记目录按 realpath 反查变体并整体委托 variants/update(四闸+strict 同源)",
+      _r47c.get("delegated") == "V47" and _r47d.get("delegated") == "V47", str((_r47c, _r47d))[:160])
+
+# 47.3 variants/install 指向已有 llama-server 的目录 → 拒默认覆盖
+_dir47 = os.path.join(_tmp, "existing47")
+os.makedirs(_dir47, exist_ok=True)
+open(os.path.join(_dir47, "llama-server"), "w").close()
+try:
+    _r47e = main.api_toolchain_install({"repo": "ggml-org/llama.cpp", "name": "X47", "dir": _dir47})
+finally:
+    pass
+check("variants/install 拒覆盖已有安装(要更新走变体更新; 要登记走添加已安装)",
+      "不会覆盖" in str(_r47e.get("error", "")), str(_r47e)[:160])
+
+# 47.4 _migrate_extras: 用户文件迁回, 旧 soname 的 .so 残留不迁(真机 libggml-base.so.0.28.0 累积坐实)
+_old47, _new47 = os.path.join(_tmp, "mig_old47"), os.path.join(_tmp, "mig_new47")
+os.makedirs(_old47, exist_ok=True)
+os.makedirs(_new47, exist_ok=True)
+for _n47 in ("model.gguf", "serve.yml", "libggml-base.so.0.28.0", "libggml-base.so.0", "llama-bench"):
+    open(os.path.join(_old47, _n47), "w").close()
+open(os.path.join(_new47, "libggml-base.so.1.2.0"), "w").close()
+_w47, _keep47 = toolchain._migrate_extras(_old47, _new47)
+check("_migrate_extras 迁回用户文件(model/serve/非库文件)",
+      os.path.isfile(os.path.join(_new47, "model.gguf"))
+      and os.path.isfile(os.path.join(_new47, "serve.yml"))
+      and os.path.isfile(os.path.join(_new47, "llama-bench"))
+      and _w47 == "" and _keep47 is False, str((sorted(os.listdir(_new47)), _w47))[:200])
+check("_migrate_extras 不迁旧 soname 库(残留随 .old 删除, 不再逐次累积)",
+      not os.path.isfile(os.path.join(_new47, "libggml-base.so.0.28.0"))
+      and not os.path.isfile(os.path.join(_new47, "libggml-base.so.0"))
+      and os.path.isfile(os.path.join(_old47, "libggml-base.so.0.28.0")),
+      str(sorted(os.listdir(_new47))))
+
 shutil.rmtree(_SELFTEST_HOME, ignore_errors=True)
 shutil.rmtree(_tmp, ignore_errors=True)
 
