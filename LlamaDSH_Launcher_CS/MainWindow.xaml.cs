@@ -12616,12 +12616,17 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 				}
 			}
 			// 共用目录闸（2026-12-06 回移 Linux main.py:1683-1685）：与界面链同口径
-			List<string> sharedAgent = new List<string>();
-			AgentUi<int>(delegate
+			// fail-closed（对齐 AgentDshUpGuard 口径，2026-12-06 OCR 审查 Medium）：AgentUi 超时/异常返回 default
+			// （引用类型即 null），这里用 null 表示「问不到共用情况」→ 拒绝，不把「没问到」当成「没共用」放行写更新。
+			// 成功路径返回实际表（空表=确认没共用，非 null），只有 null 才拒。
+			List<string>? sharedAgent = AgentUi<List<string>>(delegate
 			{
-				sharedAgent = UpdateService.VariantsSharingDir(_llamaVariants, dirVar2, dir);
-				return 0;
+				return UpdateService.VariantsSharingDir(_llamaVariants, dirVar2, dir);
 			}, 5000);
+			if (sharedAgent == null)
+			{
+				return AgentErr("无法确认该目录是否被其它变体共用（UI 线程超时/异常）——已按安全口径拒绝，请稍后在界面重试或直接在「🗂 管理引擎版本」操作");
+			}
 			if (sharedAgent.Count > 0)
 			{
 				return AgentErr("变体「" + (dirVar2?.Name ?? "?") + "」的目录同时被 " + string.Join("、", sharedAgent)
