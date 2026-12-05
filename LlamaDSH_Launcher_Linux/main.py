@@ -663,6 +663,35 @@ def api_save_config(body):
     return {"ok": True, "path": path, "config": CONFIG}
 
 
+def api_config_export(body):
+    """「另存为」(对齐 CS SaveAs_Click 的 SaveFileDialog): 由**服务端**落盘。
+
+    前端以前是 Blob + <a download> 触发下载 —— WebKit2 WebView 里这条路根本不生效
+    (没有下载处理, 点了没反应), 所以按钮"失效"。CS 的原生保存对话框在 Linux WebUI
+    里等价实现为: 弹窗输入 目录+文件名(browsePicker 选目录) → 这里写文件。
+    """
+    cfg = body.get("config") or CONFIG
+    d = (body.get("dir") or "").strip().strip('"') or state.get_config_dir()
+    name = (body.get("name") or "").strip() or state.DEFAULT_CONFIG_FILENAME
+    if "/" in name or name in ("", ".", ".."):
+        return {"error": "文件名不合法(不能含路径分隔符): %s" % name}
+    if not name.lower().endswith(".json"):
+        name += ".json"
+    if not os.path.isdir(d):
+        return {"error": "目录不存在: %s" % d}
+    path = os.path.join(d, name)
+    if os.path.exists(path) and not body.get("overwrite"):
+        return {"error": "文件已存在: %s" % path, "exists": True}
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except OSError as ex:
+        HUB.log("[配置] 另存为失败: %s(%s)" % (path, ex))
+        return {"error": "写入失败: %s" % ex}
+    HUB.log("[配置] 已另存为: " + path)
+    return {"ok": True, "path": path}
+
+
 def api_load_config(_):
     global CONFIG
     CONFIG, err = state.load_config()
@@ -1044,8 +1073,11 @@ def api_logs(body):
             "boot": HUB.boot,
             "ring": HUB.RING_SIZE,
             "seq_first_available": first_avail,
-            # 游标落在现存缓冲之前 = 中间的行已被挤出环(重启另看 boot)
-            "gap": after < first_avail - 1}
+            # 游标落在现存缓冲之前 = 中间的行已被挤出环(重启另看 boot)。
+            # after=0 是"我是新客户端, 给我环里现存的全部", 不是陈旧游标 —— 曾经这里
+            # 不分 after=0 一律报 gap, 环滚过一轮后每开一个窗口(托盘恢复/网页直开)都
+            # gap=True, 前端 pollLogs 归零重收 → 下一拍又 gap → 永久清屏, 日志区永远空白。
+            "gap": 0 < after < first_avail - 1}
 
 
 def api_logs_clear(_):
@@ -2098,6 +2130,7 @@ ROUTES = {
     ("update/dsh_remote",): api_dsh_set_remote,
     ("job",): api_job,
     ("config/save",): api_save_config,
+    ("config/export",): api_config_export,
     ("config/load",): api_load_config,
     ("config/setdir",): api_set_config_dir,
     ("schema/reload",): api_schema_reload,
@@ -2314,9 +2347,27 @@ class Handler(BaseHTTPRequestHandler):
 # 顶部与 selftest.py §32)。这里不再保留旧实现，避免有人把调用点搬回 main() 里去。
 
 
+def _maybe_open_web(args, url):
+    """服务就绪后是否弹系统浏览器(默认不弹, 只有 --open-web 才弹)。
+
+    抽成函数是为了能被真调用测一条(修前是无条件 webbrowser.open: 托盘按需 spawn 服务
+    时也照弹浏览器, "启动器启动=开 web"就是这么来的)。
+    """
+    if not getattr(args, "open_web", False):
+        return False
+    try:
+        return bool(webbrowser.open(url))
+    except Exception as ex:
+        HUB.log("[浏览器] 打开失败(%s), 可手动访问 %s" % (ex, url))
+        return False
+
+
 def main():
     ap = argparse.ArgumentParser(description="LlamaDSH Launcher (Linux 复刻版)")
     ap.add_argument("-p", "--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--open-web", action="store_true",
+                    help="服务就绪后用系统浏览器打开面板(默认**不**开: 托盘/客户端会自己拉起 GTK 窗口, "
+                         "服务被托盘按需 spawn 时弹浏览器等于抢用户焦点)")
     args = ap.parse_args()
 
     # 血统切断已经在 import 之前做完(见文件顶部 + lineage.py)：这里只做"切完才该做"的那半 ——
@@ -2366,10 +2417,9 @@ def main():
     print("主窗口: %s" % url)
     print("Llama 服务端口: 1234(默认) | DSH Web: http://127.0.0.1:%d" % DSH_PORT)
     applog.info("Web UI: %s" % url)
-    try:
-        webbrowser.open(url)
-    except Exception:
-        pass
+    # 默认不开浏览器: 服务是被托盘/客户端按需拉起的后台进程, 自己弹浏览器既抢焦点
+    # 又和"客户端窗口"重复(修前: start.sh→tray→ensure_server(main.py) 一路下来必开浏览器)。
+    _maybe_open_web(args, url)
     # SIGTERM/Ctrl+C 也要先停 llama.cpp 与 DSH: 以前直接进程了事, 两者变成孤儿进程,
     # DSH 的 lock 文件还留着(stale lock), 下次启动会撞端口误报"启动失败"。
     # 收尾放独立线程: 信号处理器运行在 serve_forever 所在的线程里, 那里 stop() 的

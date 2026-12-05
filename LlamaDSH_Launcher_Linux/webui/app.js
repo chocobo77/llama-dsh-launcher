@@ -2423,13 +2423,33 @@ function wire() {
   }));
   // 配置按钮
   $("btnSaveCfg").onclick = () => saveProfileToCfg();
+  // 另存为: CS 用原生 SaveFileDialog, WebKit2 WebView 里 blob+<a download> 点了没反应
+  // (WebView 没有下载处理), 所以改为弹窗指定 目录+文件名, 由服务端 config/export 落盘。
   $("btnExportCfg").onclick = async () => {
     await saveProfileToCfg(false);
-    const blob = new Blob([JSON.stringify(CFG, null, 2)], { type: "application/json" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "LlamaDSH_Launcher_config.json";
-    a.click();
+    const box = document.createElement("div");
+    box.innerHTML = `<div class="tiny" style="margin-bottom:4px">文件名:</div>
+      <input type="text" id="expName" class="mono" style="width:100%" value="LlamaDSH_Launcher_config.json">
+      <div class="tiny" style="margin:6px 0 4px">目录:</div>
+      <div style="display:flex;gap:6px"><input type="text" id="expDir" class="mono" style="flex:1" value="${mEsc(CFG_DIR)}">
+      <button id="expBrowse" type="button">浏览…</button></div>
+      <label class="tiny" style="display:block;margin-top:8px"><input type="checkbox" id="expOver"> 覆盖已存在的同名文件</label>`;
+    box.querySelector("#expBrowse").onclick = async () => {
+      const v = await browsePicker("dir");
+      if (v) box.querySelector("#expDir").value = v;
+    };
+    const v = await showModal({
+      title: "📤 另存配置为", body: "", extra: box,
+      buttons: [{ label: "取消", value: null }, { label: "保存", cls: "primary", value: "__ok__" }]
+    });
+    if (v !== "__ok__") return;
+    const name = box.querySelector("#expName").value.trim();
+    const dir = box.querySelector("#expDir").value.trim();
+    const overwrite = box.querySelector("#expOver").checked;
+    if (!name) { showNotice("文件名不能为空", true); return; }
+    const r = await api("config/export", { config: CFG, dir, name, overwrite });
+    if (r.error) showNotice(r.error + (r.exists ? "(勾选\"覆盖\"可替换)" : ""), true);
+    else showNotice("已另存为: " + r.path);
   };
   $("btnImportCfg").onclick = () => $("fileImport").click();
   $("fileImport").onchange = async (e) => {

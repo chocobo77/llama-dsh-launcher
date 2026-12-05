@@ -736,6 +736,29 @@ def _session_bus_ready():
         return False
 
 
+def apply_startup_mode(tray, base, minimized):
+    """启动后开什么: 默认拉起 **GTK 客户端窗口**; --minimized 才只驻托盘+进轻量化。
+
+    修前是反的 —— 托盘不开窗口, 而它 spawn 的 main.py 末尾无条件 webbrowser.open,
+    结果"启动器启动=开浏览器"。抽成函数是为了能被真调用测一条。
+    """
+    if not minimized:
+        _spawn_window(base)
+        print("[tray] 已按默认策略拉起客户端窗口(--minimized 可只要托盘)", flush=True)
+        return True
+    tray.set_lightweight(True)
+    try:
+        import urllib.request as _u
+        req = _u.Request(base + "/api/lightweight",
+                         data=json.dumps({"on": True}).encode(),
+                         headers={"Content-Type": "application/json", "X-Auth": _api_token()})
+        _u.urlopen(req, timeout=5)
+        print("[tray] 轻量化模式: 开(后台低频保活)")
+    except Exception:
+        pass
+    return False
+
+
 def main():
     if not _DBUS_OK:
         print("python3-dbus 不可用, 托盘助手无法运行(apt install python3-dbus)")
@@ -749,7 +772,8 @@ def main():
         sys.exit(2)  # 约定: start.sh 捕获 2 → 降级浏览器模式
     ap = argparse.ArgumentParser(description="LlamaDSH 托盘助手(微型常驻)")
     ap.add_argument("-p", "--port", type=int, default=8788)
-    ap.add_argument("--minimized", action="store_true", help="自启模式(默认即无窗口, 参数仅为兼容)")
+    ap.add_argument("--minimized", action="store_true",
+                    help="自启模式: 只驻托盘不开窗口(默认**开** GTK 客户端窗口)")
     args = ap.parse_args()
 
     base = ensure_server(args.port)
@@ -766,16 +790,7 @@ def main():
                     on_show=lambda: _spawn_window(base),
                     on_quit=loop.quit)
     tray.start()
-    tray.set_lightweight(True)
-    try:
-        import urllib.request as _u
-        req = _u.Request(base + "/api/lightweight",
-                         data=json.dumps({"on": True}).encode(),
-                         headers={"Content-Type": "application/json", "X-Auth": _api_token()})
-        _u.urlopen(req, timeout=5)
-        print("[tray] 轻量化模式: 开(后台低频保活)")
-    except Exception:
-        pass
+    apply_startup_mode(tray, base, args.minimized)
     print("[tray] 托盘就绪: 左键显示主窗口, 右键菜单 | 进程常驻 ~25MB", flush=True)
     loop.run()
 

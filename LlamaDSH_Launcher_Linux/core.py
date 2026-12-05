@@ -77,6 +77,7 @@ _TMP_NS = _private_tmp_ns()
 DSH_BOOT_LOG = os.path.join(_TMP_NS, "dsh_boot.log")
 DSH_REBUILD_LOG = os.path.join(_TMP_NS, "dsh_rebuild.log")
 DSH_REBUILD_SCRIPT = os.path.join(_TMP_NS, "dsh_rebuild.sh")
+REBUILD_BEAT = 20   # 重建进度心跳间隔(秒); 自测会调小它来真跑一遍 _poll_rebuild
 CONVERT_LOG_NAME = "llamadsh_convert.log"
 TOOLS_DIR = os.path.join(os.path.expanduser("~"), ".dsh_launcher_tools")
 
@@ -1119,7 +1120,7 @@ class DshRunner:
             missing = "pnpm" if not pnpm_exe else "node"
             return False, ("找不到可执行文件 %s(PATH 与 ~/.local/bin 都没有) —— 请先在"
                            "「Node 环境」一键安装, 或手工执行重建三步" % missing)
-        script = _rebuild_script(dsh_dir, pnpm_exe, node_exe)
+        script = self._rebuild_script(dsh_dir, pnpm_exe, node_exe)
         with open(DSH_REBUILD_SCRIPT, "w", encoding="utf-8") as f:
             f.write(script)
         try:
@@ -1137,33 +1138,66 @@ class DshRunner:
 
     def _poll_rebuild(self, head, on_done):
         deadline = time.time() + 30 * 60
-        _logged = set()
+        # 以前每 2s **重读整份日志**, 且只放行 "===" / "EXITCODE" 开头的行。
+        # 结果真机表现: "=== 1/3 ===" 之后整整 6 分钟屏幕上一个字都不动(pnpm build:lib
+        # 那几千行输出全被丢掉), 用户以为重建卡死 —— "检查进度感觉不正常"正是这个。
+        # 现在按字节偏移增量读: 步骤标记即时上报, 错误行放行(封顶防刷屏),
+        # 另外每 20s 打一条心跳(当前步骤/已耗时/新增输出行数/最近一行), 让"在干活"可见。
+        pos = 0
+        prev_tail = ""   # 上一块尾部: 跨读边界被切断的 "EXITCODE:0" 也要认出来
+        step = "1/3 pnpm clean"
+        new_lines = 0
+        quiet_secs = 0
+        last_out = ""
+        err_shown = 0
+        t0 = time.time()
+        beat = 0.0
         while time.time() < deadline and not self.rebuild_stop.is_set():
             time.sleep(2)
             try:
                 with open(DSH_REBUILD_LOG, "r", encoding="utf-8", errors="replace") as f:
+                    f.seek(pos)
                     txt = f.read()
+                    pos = f.tell()
             except OSError:
                 continue
             for ln in txt.splitlines():
-                if (ln.startswith("===") or ln.startswith("EXITCODE")) and ln not in _logged:
-                    # 每 2s 重读整份日志: 不去重的话 "=== 1/3 ===" 那三行每拍都重发一遍
-                    # (dedup 只挡相邻同文, 而 === 1/3 的上一行是 === 3/3), 全程刷屏两千条。
-                    _logged.add(ln)
-                    self.hub.log("[dsh-rebuild] " + ln)
-            if "EXITCODE:0" in txt:
+                s = ln.strip()
+                if not s:
+                    continue
+                new_lines += 1
+                if s.startswith("===") or s.startswith("EXITCODE"):
+                    step = s.strip("= ").strip() or step
+                    self.hub.log("[dsh-rebuild] " + s)
+                elif re.search(r"(^|\s)(ERR_|npm ERR|error[:\s]|Error:|FAILED)", s) and err_shown < 20:
+                    err_shown += 1
+                    self.hub.log("[dsh-rebuild] ⚠ " + s[:200])
+                else:
+                    last_out = s[-160:]
+            if not txt:
+                quiet_secs += 2
+            else:
+                quiet_secs = 0
+            if time.time() - beat >= REBUILD_BEAT:
+                beat = time.time()
+                self.hub.log("[dsh-rebuild] 进度: %s | 已 %d 分 %d 秒 | 新增输出 %d 行%s%s" % (
+                    step, int(time.time() - t0) // 60, int(time.time() - t0) % 60, new_lines,
+                    (" | 最近: " + last_out) if last_out else "",
+                    (" | ⚠ 已 %d 秒无新输出" % quiet_secs) if quiet_secs >= 60 else ""))
+            if "EXITCODE:0" in prev_tail + txt:
                 state.save_build_state(head)
                 self.hub.log("--- DSH 重建完成 ---")
                 self.status = "stopped"
                 if on_done:
                     on_done(True)
                 return
-            if "EXITCODE:1" in txt:
+            if "EXITCODE:1" in prev_tail + txt:
                 self.hub.log("--- DSH 重建失败,请查看日志: %s ---" % DSH_REBUILD_LOG)
                 self.status = "stopped"
                 if on_done:
                     on_done(False)
                 return
+            prev_tail = txt[-64:]
         self.hub.log("--- DSH 重建超时(30 分钟)---")
         self.status = "stopped"
         if on_done:

@@ -4365,12 +4365,109 @@ finally:
 check("pnpm/node 都找不到时重建必须显式失败且不启动构建(修前直接 spawn 然后日志报 command not found)",
       _ok26r is False and "pnpm" in (_msg26r or "") and _dr26.status != "rebuilding",
       str((_ok26r, _msg26r)))
+# 26.3b 成功路径必须真跑到脚本落盘(事故: rebuild 里裸调 _rebuild_script, 静态方法名
+# 不在模块作用域 → 每次点重建都 NameError, 而上面那条只走"找不到 pnpm"的早退分支碰不到)
+_dr26b = core.DshRunner(core.LogHub(), {"defs": []})
+_scr26b = os.path.join(_tmp, "rebuild26b.sh")
+_log26b = os.path.join(_tmp, "rebuild26b.log")
+_spawned26b = []
+_saved26b = (core.DSH_REBUILD_SCRIPT, core.DSH_REBUILD_LOG, core._abs_exe,
+             core.subprocess.Popen, core.DshRunner.git_head)
+core.DSH_REBUILD_SCRIPT, core.DSH_REBUILD_LOG = _scr26b, _log26b
+core._abs_exe = lambda name: "/usr/bin/" + name
+core.subprocess.Popen = lambda *a, **k: _spawned26b.append(a)
+core.DshRunner.git_head = staticmethod(lambda d: "b" * 40)
+try:
+    _ok26b, _msg26b = _dr26b.rebuild({"DshDir": _dshdir26}, None)
+finally:
+    _dr26b.rebuild_stop.set()
+    (core.DSH_REBUILD_SCRIPT, core.DSH_REBUILD_LOG, core._abs_exe,
+     core.subprocess.Popen, core.DshRunner.git_head) = _saved26b
+check("重建成功路径: 脚本必须真写入并以 bash 启动(修前 NameError: _rebuild_script)",
+      _ok26b is True and _msg26b is None and _dr26b.status == "rebuilding"
+      and os.path.isfile(_scr26b) and "/usr/bin/pnpm clean" in io.open(_scr26b, encoding="utf-8").read()
+      and _spawned26b and _spawned26b[0][0] == ["bash", _scr26b],
+      str((_ok26b, _msg26b, _dr26b.status, _spawned26b)))
 _old_core26 = _load_old26("core.py", "old_core_r17")
 _old_core_src26 = io.open(os.path.join(_old_dir26, "core.py"), encoding="utf-8").read()
 check("对照(修前副本): 脚本模板是裸 pnpm 且没有可测的 _rebuild_script",
       not hasattr(_old_core26.DshRunner, "_rebuild_script")
       and '"pnpm clean"' in _old_core_src26 and "_rebuild_script" not in _old_core_src26,
       "修前副本内容不符合预期")
+
+# 26.3c 重建进度必须真衔接(事故: 只放行 "===/EXITCODE" 行, build:lib 那 6 分钟屏幕全静默,
+#       用户以为卡死)。真跑一遍 _poll_rebuild: 增量喂日志, 断言步骤/错误/心跳都到了 hub。
+_log26c = os.path.join(_tmp, "rebuild26c.log")
+_open26c = io.open(_log26c, "w", encoding="utf-8")
+_dr26c = core.DshRunner(core.LogHub(), {"defs": []})
+_lines26c = []
+_old_dr26c_hublog = _dr26c.hub.log
+_dr26c.hub.log = lambda t, *a, **k: _lines26c.append(t)
+_real_beat26c = core.REBUILD_BEAT
+_old_bs_save26c = core.state.save_build_state
+core.state.save_build_state = lambda h: None
+core.REBUILD_BEAT = 0.1
+core.DSH_REBUILD_LOG = _log26c
+try:
+    _open26c.write("=== 1/3 pnpm clean ===\ncleaned ok\n")
+    _open26c.flush()
+    _th26c = threading.Thread(target=_dr26c._poll_rebuild, args=("h26c", None), daemon=True)
+    _th26c.start()
+    time.sleep(0.6)
+    _open26c.write("=== 2/3 pnpm build:lib ===\n" + "\n".join(
+        "transforming %d files" % i for i in range(50))
+        + "\nERR_PNPM_RECURSIVE_RUN_FIRST_FAIL\n")
+    _open26c.flush()
+    time.sleep(0.6)
+    _open26c.write("=== 3/3 vite build ===\nbuilt\n")
+    _open26c.flush()
+    time.sleep(0.6)
+    _open26c.write("EXITCODE:0\n")
+    _open26c.flush()
+    _th26c.join(5)
+finally:
+    core.REBUILD_BEAT = _real_beat26c
+    core.state.save_build_state = _old_bs_save26c
+    _dr26c.hub.log = _old_dr26c_hublog
+    _open26c.close()
+_j26c = "\n".join(_lines26c)
+check("重建进度: 三个步骤标记都必须即时上报",
+      all(x in _j26c for x in ("=== 1/3 pnpm clean ===", "=== 2/3 pnpm build:lib ===",
+                               "=== 3/3 vite build ===")) and "EXITCODE:0" in _j26c, _j26c[:400])
+check("重建进度: 必须有周期心跳(修前 build:lib 全程 6 分钟零输出, 看着像卡死)",
+      any("进度:" in t and "新增输出" in t and "最近:" in t for t in _lines26c), _j26c[:500])
+check("重建进度: 错误行放行但逐行普通输出不得刷屏(50 行只留最近一行)",
+      any("ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL" in t and "⚠" in t for t in _lines26c)
+      and sum(1 for t in _lines26c if "transforming" in t) <= 1, _j26c[:500])
+check("重建进度: 完成后状态归 stopped 且线程真退出",
+      _dr26c.status == "stopped" and not _th26c.is_alive(), str(_dr26c.status))
+
+# 26.3d 「另存为」= 服务端落盘(修前是 blob+a.download, WebKit2 WebView 里点了毫无反应)
+_exp_dir = os.path.join(_tmp, "exp26d")
+os.makedirs(_exp_dir, exist_ok=True)
+_exp1 = main.api_config_export({"config": {"Profiles": {"p": {}}, "CurrentProfile": "p"},
+                                "dir": _exp_dir, "name": "备份"})
+_exp_p = os.path.join(_exp_dir, "备份.json")
+check("config/export 必须真写出 JSON(修前 WebKit 里下载根本不生效)",
+      _exp1.get("ok") is True and os.path.isfile(_exp_p)
+      and json.load(io.open(_exp_p, encoding="utf-8"))["CurrentProfile"] == "p", str(_exp1))
+_exp2 = main.api_config_export({"config": {"Profiles": {}}, "dir": _exp_dir, "name": "备份.json"})
+check("config/export 默认不得覆盖同名文件(要如实报 exists)",
+      _exp2.get("error") and _exp2.get("exists") is True
+      and json.load(io.open(_exp_p, encoding="utf-8"))["CurrentProfile"] == "p", str(_exp2))
+_exp3 = main.api_config_export({"config": {"Profiles": {}, "CurrentProfile": "新"},
+                                "dir": _exp_dir, "name": "备份.json", "overwrite": True})
+check("config/export 勾选覆盖后必须写入新内容",
+      _exp3.get("ok") is True
+      and json.load(io.open(_exp_p, encoding="utf-8"))["CurrentProfile"] == "新", str(_exp3))
+for _bad, _why in (({"name": "a/b.json", "dir": _exp_dir}, "含路径分隔符"),
+                   ({"name": "x.json", "dir": os.path.join(_exp_dir, "nope")}, "目录不存在")):
+    _badin = dict(_bad); _badin["config"] = {"Profiles": {}}
+    check("config/export 拒绝 %s 的请求" % _why,
+          "error" in main.api_config_export(_badin), str(_bad))
+check("前端「另存为」必须改走服务端 config/export(不再依赖 blob 下载)",
+      'api("config/export"' in io.open(os.path.join(APP, "webui", "app.js"), encoding="utf-8").read(),
+      "app.js 仍用 blob+a.download")
 
 # 26.4 转换器: 并发拒绝 + 目录校验 + 真假启动可区分
 _cv26 = main.CONVERTER
@@ -4672,6 +4769,21 @@ check("游标落在现存缓冲之前(中间行已被挤出环)时必须如实�
       _r29gap["gap"] is True and _r29gap["seq_first_available"] == 5000
       and _r29gap["lines"][0] == {"seq": 5000, "level": "INFO", "text": "环头哨兵行"},
       str({k: v for k, v in _r29gap.items() if k != "lines"})[:260])
+# 事故(托盘恢复后日志全黑): after=0 是"新客户端要环里现存的全部", 不是陈旧游标。
+# 修前不分 after=0 一律 gap = (环头 5000 > 1), 前端 pollLogs 收到 gap 就归零清屏,
+# 下一拍 after 又是 0 又 gap ⇒ 每次开窗都永久空白(只在环滚过一轮后发作)。
+main.HUB = _ovf29
+try:
+    _r29fresh = main.api_logs({"after": 0})
+    _r29gap2 = main.api_logs({"after": 4000})   # 真陈旧游标: 仍须报 gap
+finally:
+    main.HUB = _real_hub29
+check("新客户端(after=0)不得被当成 gap, 必须直接回环里现存的行(修前环滚一轮后日志区永久空白)",
+      _r29fresh["gap"] is False and _r29fresh["after"] == 5000
+      and [l["text"] for l in _r29fresh["lines"]] == ["环头哨兵行"],
+      str({k: v for k, v in _r29fresh.items() if k != "lines"})[:260])
+check("对照: 陈旧游标(after=4000, 环头 5000)仍必须报 gap(不得把修复做成一律不报)",
+      _r29gap2["gap"] is True, str({k: v for k, v in _r29gap2.items() if k != "lines"})[:260])
 
 # 29.5 DSH 噪音折叠可回溯: 汇总行要指出全文所在的 boot log
 _h29c = core.LogHub()
@@ -6128,6 +6240,50 @@ _clisrc42 = io.open("cli.py", encoding="utf-8").read()
 check("cli save: 组装 {config} 再发(空 body 会被服务端拒绝, 与 Windows 空 body 语义不同)",
       '"__save__"' in _clisrc42 and '"config/save"' in _clisrc42
       and '"profiles"' in _clisrc42, "")
+
+# 43) 启动默认打开的是**客户端窗口**, 不是浏览器(用户点名)
+# 43.1 main.py 服务不再无条件弹浏览器
+class _Args43:
+    open_web = False
+_opens43 = []
+_realwb43 = main.webbrowser.open
+main.webbrowser.open = lambda u, *a, **k: _opens43.append(u) or True
+try:
+    _r43a = main._maybe_open_web(_Args43(), "http://127.0.0.1:9")
+    _seen43a = list(_opens43)                       # 先取快照: 否则被第二次调用污染
+    _Args43.open_web = True
+    _r43b = main._maybe_open_web(_Args43(), "http://127.0.0.1:9")
+finally:
+    main.webbrowser.open = _realwb43
+check("服务默认不弹浏览器(修前 main.py 末尾无条件 webbrowser.open, 托盘 spawn 服务也照弹)",
+      _r43a is False and _seen43a == [], str((_r43a, _seen43a)))
+check("对照: --open-web 时必须真弹(修复不能做成永远不弹)",
+      _r43b is True and _opens43 == ["http://127.0.0.1:9"], str(_opens43))
+
+# 43.2 托盘启动策略: 默认拉起 GTK 窗口, --minimized 才只驻托盘
+_spawns43 = []
+_real_spw43 = _tray._spawn_window
+_tray._spawn_window = lambda base: _spawns43.append(base)
+class _Tray43:
+    def __init__(self): self.light = None
+    def set_lightweight(self, on): self.light = on
+_t43 = _Tray43()
+_t43m = _Tray43()          # 两条路径各用各的实例, 否则轻量化标志互相污染
+try:
+    _w43 = _tray.apply_startup_mode(_t43, "http://127.0.0.1:9", False)
+    _spawn43 = list(_spawns43)
+    _light43 = _t43.light
+    _m43 = _tray.apply_startup_mode(_t43m, "http://127.0.0.1:9", True)
+finally:
+    _tray._spawn_window = _real_spw43
+check("托盘默认必须拉起客户端窗口(修前默认不开窗口, 只让服务去开浏览器)",
+      _w43 is True and _spawn43 == ["http://127.0.0.1:9"] and _light43 is None,
+      str((_w43, _spawn43, _light43)))
+check("对照: --minimized(自启)时必须只驻托盘并进轻量化, 不开窗口",
+      _m43 is False and len(_spawn43) == 1 and _t43m.light is True,
+      str((_m43, _spawn43, _t43m.light)))
+check("自启桌面项仍带 --minimized(开机自启不该弹窗)",
+      "--minimized" in io.open(os.path.join(APP, "install.sh"), encoding="utf-8").read(), "")
 
 shutil.rmtree(_SELFTEST_HOME, ignore_errors=True)
 shutil.rmtree(_tmp, ignore_errors=True)
