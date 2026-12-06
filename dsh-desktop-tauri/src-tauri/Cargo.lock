@@ -878,6 +878,7 @@ dependencies = [
 name = "dsh-desktop-tauri"
 version = "0.1.22"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "tauri",

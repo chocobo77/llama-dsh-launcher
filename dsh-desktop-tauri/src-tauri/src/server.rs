@@ -198,15 +198,18 @@ fn node_program() -> String {
 }
 
 /// The Node that runs a checkout's CLI. A harness deployed by the installer
-/// carries its own copy at <checkout>\node\node.exe — that is where
-/// deploy-harness.ps1 unpacks the official zip — and a terminal user may have no
-/// Node on PATH at all. Only when the checkout has none do we fall back to the
-/// bundled resource or PATH.
+/// carries its own copy — `<checkout>\node\node.exe` on Windows (where
+/// deploy-harness.ps1 unpacks the official zip), `<checkout>/node/bin/node` on
+/// Unix — and a terminal user may have no Node on PATH at all. Only when the
+/// checkout has none do we fall back to the bundled resource or PATH.
 pub(crate) fn node_for_checkout(checkout: &Path) -> String {
     if let Some(explicit) = env_var("DSH_TAURI_NODE") {
         return explicit;
     }
+    #[cfg(windows)]
     let own = checkout.join("node").join("node.exe");
+    #[cfg(unix)]
+    let own = checkout.join("node").join("bin").join("node");
     if own.is_file() {
         return own.to_string_lossy().into_owned();
     }
@@ -254,14 +257,36 @@ pub(crate) fn default_checkout() -> Option<PathBuf> {
 
 /// Is `dsh` on PATH (the shim the Desktop "管理 dsh 命令" flow or npm installs)?
 fn dsh_on_path() -> bool {
-    let mut cmd = Command::new("where.exe");
-    cmd.arg("dsh").stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]
     {
+        let mut cmd = Command::new("where.exe");
+        cmd.arg("dsh").stdout(Stdio::null()).stderr(Stdio::null());
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no probe flash
+        cmd.status().map(|s| s.success()).unwrap_or(false)
     }
-    cmd.status().map(|s| s.success()).unwrap_or(false)
+    #[cfg(unix)]
+    {
+        // Search PATH (`:`-separated) for an executable `dsh` entry. No probe
+        // process: reading the directories is both faster and quieter than
+        // spawning `where`-equivalents, and a broken PATH entry simply never
+        // matches.
+        let Some(path) = env_var("PATH") else {
+            return false;
+        };
+        path.split(':')
+            .filter(|dir| !dir.is_empty())
+            .any(|dir| is_executable_file(&Path::new(dir).join("dsh")))
+    }
+}
+
+/// A regular file with at least one execute bit — the Unix meaning of "on PATH".
+#[cfg(unix)]
+fn is_executable_file(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
 }
 
 /// Resolve how to start the host. Ladder, first hit wins:
@@ -269,8 +294,11 @@ fn dsh_on_path() -> bool {
 /// 2. Bundled runtime: `resources/cli/lib/bin.js` (see `bundle.resources`).
 /// 3. `DSH_CHECKOUT`: checkout root whose `apps/cli/lib/bin.js` runs `dsh web`.
 /// 4. Dev default: monorepo checkout inferred from the exe location.
-/// 5. `dsh` on PATH (`cmd.exe /C dsh web …`). The wrapper is never left behind
-///    with its node child: every child goes into a kill-on-close job object.
+/// 5. `dsh` on PATH (Windows: `cmd.exe /C dsh web …`; Unix: `dsh` directly —
+///    the shim's node/pnpm children stay in the Host's process group, so a
+///    group signal reaches the whole tree). On Windows the wrapper is never
+///    left behind with its node child: every child goes into a kill-on-close
+///    job object.
 pub fn launch_plan(port: u16) -> Result<LaunchPlan, String> {
     if let Some(cmd) = env_var("DSH_TAURI_CMD") {
         let args = match env_var("DSH_TAURI_ARGS") {
@@ -325,13 +353,23 @@ pub fn launch_plan(port: u16) -> Result<LaunchPlan, String> {
     }
 
     if dsh_on_path() {
-        return Ok(LaunchPlan {
-            program: "cmd.exe".into(),
-            args: {
-                let mut a = vec!["/C".into(), "dsh".into()];
+        // Windows needs the cmd wrapper to resolve the `.cmd` shim; on Unix the
+        // shim is an executable script, so `dsh` runs directly and stays in the
+        // Host's own process group.
+        #[cfg(windows)]
+        let (program, args) = (
+            "cmd.exe".to_string(),
+            {
+                let mut a = vec!["/C".to_string(), "dsh".to_string()];
                 a.extend(default_web_args(port));
                 a
             },
+        );
+        #[cfg(unix)]
+        let (program, args) = ("dsh".to_string(), default_web_args(port));
+        return Ok(LaunchPlan {
+            program,
+            args,
             cwd: None,
             source: "PATH dsh",
         });
@@ -384,7 +422,11 @@ fn workspace_override() -> Option<PathBuf> {
 }
 
 fn default_workspace() -> Option<PathBuf> {
-    env_var("USERPROFILE").map(PathBuf::from)
+    #[cfg(windows)]
+    let home = env_var("USERPROFILE");
+    #[cfg(unix)]
+    let home = env_var("HOME");
+    home.map(PathBuf::from)
 }
 
 /// `DSH_TAURI_HOME` becomes the child's `DSH_HOME`: the machine-level state root
@@ -418,6 +460,15 @@ pub fn parse_board_lock(text: &str) -> Option<BoardOwner> {
     })
 }
 
+/// The JS runtimes a Host may run under. Windows image names carry `.exe`;
+/// Unix image names (the basename of `/proc/<pid>/exe`) never do. One table,
+/// two spellings — every runtime gate (takeover targeting, rejection reasons)
+/// reads this.
+#[cfg(windows)]
+const RUNTIMES: [&str; 3] = ["node.exe", "bun.exe", "deno.exe"];
+#[cfg(unix)]
+const RUNTIMES: [&str; 3] = ["node", "bun", "deno"];
+
 /// Should this row be treated as a DSH web Host? A takeover force-kills process
 /// trees on the strength of this decision, so the evidence is more than a
 /// substring: the image has to *be* a JS runtime (not end with one —
@@ -430,7 +481,6 @@ pub fn is_dsh_host_row(name: &str, cmdline: &str) -> bool {
         Some(script) => script,
         None => return false,
     };
-    const RUNTIMES: [&str; 3] = ["node.exe", "bun.exe", "deno.exe"];
     if !RUNTIMES.iter().any(|r| name.eq_ignore_ascii_case(r)) {
         return false;
     }
@@ -447,7 +497,12 @@ pub fn is_dsh_host_row(name: &str, cmdline: &str) -> bool {
         // the relative path has to name the harness layout: any bin.js + `web`
         // combo of somebody else's program must not earn a tree force-kill.
         ScriptKind::Relative => {
+            // Windows command lines mix `\` and `/`; on Unix a `\` is an
+            // ordinary filename character, so no separator folding there.
+            #[cfg(windows)]
             let norm = script.replace('\\', "/").to_ascii_lowercase();
+            #[cfg(unix)]
+            let norm = script.to_ascii_lowercase();
             norm.contains("apps/cli/lib/bin.js")
         }
         // Fragments of an env dump or an echo: separators that no single path
@@ -458,12 +513,11 @@ pub fn is_dsh_host_row(name: &str, cmdline: &str) -> bool {
 
 /// Why a rejected lock owner was rejected, so the log stops being a dead end.
 pub fn host_rejection_reason(name: &str, cmdline: &str) -> String {
-    const RUNTIMES: [&str; 3] = ["node.exe", "bun.exe", "deno.exe"];
     match dsh_host_script(cmdline) {
         None => "命令行里没有 `bin.js` + 完整参数 `web`".into(),
         Some(script) => {
             if !RUNTIMES.iter().any(|r| name.eq_ignore_ascii_case(r)) {
-                format!("镜像名是 {name}，不是 node.exe/bun.exe/deno.exe")
+                format!("镜像名是 {name}，不是 {}", RUNTIMES.join("/"))
             } else {
                 match script_kind(&script) {
                     ScriptKind::NotAPath => format!("{script} 不像一个路径"),
@@ -483,6 +537,7 @@ enum ScriptKind {
     NotAPath,
 }
 
+#[cfg(windows)]
 fn script_kind(script: &str) -> ScriptKind {
     let body = script.strip_prefix("//?/").unwrap_or(script);
     let bytes = body.as_bytes();
@@ -508,9 +563,24 @@ fn script_kind(script: &str) -> ScriptKind {
     ScriptKind::Relative
 }
 
+#[cfg(unix)]
+fn script_kind(script: &str) -> ScriptKind {
+    // A leading `/` is the only absolute shape on Unix.
+    if script.starts_with('/') {
+        return ScriptKind::Absolute;
+    }
+    // A `:` anywhere means the token spans a PATH list (`PATH=/a:/b`), a `;`
+    // the same kind of fragment from a shell dump — neither is a single path.
+    if script.contains(':') || script.contains(';') {
+        return ScriptKind::NotAPath;
+    }
+    ScriptKind::Relative
+}
+
 /// The `bin.js` a command line runs, when it runs `bin.js web`; `None` otherwise.
 /// Case-folding keeps every index aligned with the case-preserving copy, so the
 /// path can be cut from either.
+#[cfg(windows)]
 pub fn dsh_host_script(cmdline: &str) -> Option<String> {
     // Both device-path spellings, then one separator style: every caller works
     // on this shape, so `//?/` cannot be stripped in one place and missed in
@@ -548,6 +618,40 @@ pub fn dsh_host_script(cmdline: &str) -> Option<String> {
     None
 }
 
+/// The Unix shape: no device paths, no backslash folding — a `\` is an ordinary
+/// filename character here, so the command line is scanned as-is. A `:` right
+/// in front of `bin.js` (a `PATH=…:bin.js` fragment) is *not* a boundary and is
+/// rejected here, one step earlier than the Windows version needs; a `:` deeper
+/// inside the token (`PATH=/a:/b/bin.js`) is extracted loosely, exactly like
+/// Windows does, and rejected one gate later by `script_kind` (NotAPath).
+#[cfg(unix)]
+pub fn dsh_host_script(cmdline: &str) -> Option<String> {
+    let lower = cmdline.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    const NAME: &str = "bin.js";
+    let mut at = 0usize;
+    while let Some(hit) = lower[at..].find(NAME) {
+        let start = at + hit;
+        // A path boundary, not the tail of some other name (`ubin.js`).
+        let before_ok = start == 0 || matches!(bytes[start - 1], b'/' | b'"' | b'\'');
+        let mut token = start;
+        while token > 0 && !matches!(bytes[token - 1], b' ' | b'"' | b'\'') {
+            token -= 1;
+        }
+        let mut j = start + NAME.len();
+        // Command lines quote the path: `"…/bin.js" web`.
+        while j < bytes.len() && matches!(bytes[j], b' ' | b'"' | b'\'') {
+            j += 1;
+        }
+        let whole_argument = matches!(bytes.get(j + 3), None | Some(b' ') | Some(b'"') | Some(b'\''));
+        if before_ok && lower[j..].starts_with("web") && whole_argument {
+            return Some(cmdline[token..start + NAME.len()].to_string());
+        }
+        at = start + NAME.len();
+    }
+    None
+}
+
 /// Last-writer-wins policy for the single-owner board: two hosts cannot share
 /// one `$DSH_HOME`, and running the desktop app beside a terminal session
 /// should not require a second state root. So before starting its Host the
@@ -564,13 +668,24 @@ fn takeover_enabled() -> bool {
 }
 
 /// The home whose board is at stake: the override the shell itself injects, or
-/// the inherited `DSH_HOME`, or `%USERPROFILE%\.dsh`.
+/// the inherited `DSH_HOME`, or the user's default state root (`~/.dsh` on both
+/// platforms — the same place the launcher's `DshRunner.lock_path()` reads).
 fn board_lock_path() -> Option<PathBuf> {
     let home = home_override()
         .map(PathBuf::from)
         .or_else(|| env_var("DSH_HOME").map(PathBuf::from))
-        .or_else(|| env_var("USERPROFILE").map(|u| PathBuf::from(u).join(".dsh")))?;
+        .or_else(default_state_root)?;
     Some(home.join("task-board").join("ledger-v2.lock"))
+}
+
+#[cfg(windows)]
+fn default_state_root() -> Option<PathBuf> {
+    env_var("USERPROFILE").map(|u| PathBuf::from(u).join(".dsh"))
+}
+
+#[cfg(unix)]
+fn default_state_root() -> Option<PathBuf> {
+    env_var("HOME").map(|u| PathBuf::from(u).join(".dsh"))
 }
 
 /// Resolve the host port. No fallback to an ephemeral port on purpose: a
@@ -759,6 +874,140 @@ fn list_session_processes() -> Result<Vec<ProcRow>, &'static str> {
     }
 }
 
+/// The Unix shape of the enumeration: one `/proc` walk instead of one CIM call,
+/// emitting the *same* pipe format so `parse_process_rows`, `own_pids` and every
+/// fixture serve both platforms unchanged. There is no session-0 exclusion (that
+/// is a Windows service-isolation concept) — instead, rows without a command
+/// line are dropped, which is the same filter the CIM query applies and also
+/// removes kernel threads and zombies. The scan is synchronous and takes
+/// milliseconds, so unlike the PowerShell helper it needs no timeout.
+/// Delimiter positions of the comm field in a `/proc/<pid>/stat` line:
+/// `(first_open, last_close)`. The line starts with the pid, so the first `(`
+/// is unambiguous even when comm itself contains parens; the last `)` is the
+/// closing delimiter even when comm contains `)`. `None` for a line we cannot
+/// parse — callers skip the row.
+#[cfg(unix)]
+fn stat_delims(stat: &str) -> Option<(usize, usize)> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    (close > open).then_some((open, close))
+}
+
+#[cfg(unix)]
+fn list_session_processes() -> Result<Vec<ProcRow>, &'static str> {
+    let entries = match std::fs::read_dir("/proc") {
+        Ok(entries) => entries,
+        Err(_) => return Err("进程枚举未能启动（/proc 不可读）"),
+    };
+    let boot_ms = proc_boot_ms();
+    let ticks = clock_ticks_per_sec();
+    let mut rows = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
+        let name = entry.file_name().into_string().unwrap_or_default();
+        let pid: u32 = match name.parse() {
+            Ok(pid) if pid != 0 => pid,
+            _ => continue,
+        };
+        // stat: `pid (comm) state ppid pgrp session … starttime …`. comm is
+        // parenthesised and may itself contain spaces and parens, so the fields
+        // after it start at the LAST ')'. Fields are 1-based; `rest` begins at
+        // field 3 (state), hence ppid = rest[1] (field 4), session = rest[3]
+        // (field 6), starttime = rest[19] (field 22, in clock ticks).
+        let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            Err(_) => continue, // exited between readdir and read
+        };
+        let (open, close) = match stat_delims(&stat) {
+            Some(delim) => delim,
+            None => continue,
+        };
+        let comm = stat.get(open + 1..close).unwrap_or_default().to_string();
+        let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+        if rest.len() < 20 {
+            continue;
+        }
+        let ppid: u32 = rest[1].parse().unwrap_or(0);
+        let session: u32 = rest[3].parse().unwrap_or(0);
+        let starttime: u64 = rest[19].parse().unwrap_or(0);
+        // An empty cmdline means kernel thread or zombie — out of scope, exactly
+        // like the CIM `$_.CommandLine` filter.
+        let cmdline = match std::fs::read(format!("/proc/{pid}/cmdline")) {
+            Ok(raw) if !raw.is_empty() => quote_join_cmdline(&raw),
+            _ => continue,
+        };
+        let created_ms = boot_ms.map(|boot| boot + starttime * 1000 / ticks);
+        // The row's `name` must be the *executable image* name — the Unix
+        // counterpart of the CIM `Name` the Windows route reads — because that
+        // is what the RUNTIMES gate compares against. comm is the thread name
+        // and applications may rename it: the reference machine's live DSH host
+        // reports comm "MainThread" while its exe is node, and a comm-based gate
+        // would blind the takeover to exactly the host it exists to retire.
+        // /proc/<pid>/exe is owner-readable only, so a foreign process (or a
+        // race with exit) falls back to comm.
+        let name = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .and_then(|exe| exe.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or(comm);
+        rows.push(ProcRow {
+            pid,
+            created_ms,
+            name,
+            parent: ppid,
+            session,
+            cmdline,
+        });
+    }
+    Ok(rows)
+}
+
+/// `/proc/<pid>/cmdline` is NUL-separated argv; join it the way a shell would
+/// present a command line — quoting arguments that contain spaces or quotes — so
+/// the takeover's path-boundary and quote-skipping rules see the same shapes on
+/// both platforms.
+#[cfg(unix)]
+fn quote_join_cmdline(raw: &[u8]) -> String {
+    raw.split(|b| *b == 0)
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| {
+            let s = String::from_utf8_lossy(arg);
+            if s.contains([' ', '"', '\'']) {
+                format!("\"{s}\"")
+            } else {
+                s.into_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Boot time in unix milliseconds (`/proc/stat` `btime`, seconds since epoch).
+/// `None` degrades every `created_ms` to `None` — the takeover then skips the
+/// PID-reuse recheck rather than guessing, which is the safe direction.
+#[cfg(unix)]
+fn proc_boot_ms() -> Option<u64> {
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    for line in stat.lines() {
+        if let Some(rest) = line.strip_prefix("btime ") {
+            return rest.trim().parse::<u64>().ok()?.checked_mul(1000);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn clock_ticks_per_sec() -> u64 {
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if ticks > 0 {
+        ticks as u64
+    } else {
+        100 // the near-universal default; only reached if sysconf fails
+    }
+}
+
 /// Parse `pid|createdMs|name|parentId|sessionId|commandLine` rows: only the first
 /// five separators are consumed, so a command line containing `|` survives
 /// intact; an unparsable timestamp degrades to `None` rather than dropping it.
@@ -867,6 +1116,123 @@ fn force_kill_tree(pid: u32) {
         .stderr(Stdio::null())
         .creation_flags(0x0800_0000);
     let _ = kill.output();
+}
+
+/// The account behind each candidate PID, from `/proc/<pid>/status` — readable
+/// for every process on the system, so unlike the Windows version this needs no
+/// helper process at all. The real UID is the account; `getpwuid` names it, and
+/// an unresolvable UID degrades to its numeric string (the same user then still
+/// compares equal to itself, a foreign user still does not).
+#[cfg(unix)]
+fn process_owners(pids: &[u32]) -> std::collections::HashMap<u32, String> {
+    let mut owners = std::collections::HashMap::new();
+    for pid in pids {
+        let status = match std::fs::read_to_string(format!("/proc/{pid}/status")) {
+            Ok(status) => status,
+            Err(_) => continue, // gone or unreadable: "no owner", same as Windows
+        };
+        // "Uid:\t<real>\t<effective>\t<saved>\t<fs>" — the real UID is the account.
+        let uid = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|first| first.parse::<u32>().ok());
+        if let Some(uid) = uid {
+            owners.insert(*pid, account_name(uid));
+        }
+    }
+    owners
+}
+
+#[cfg(unix)]
+fn account_name(uid: u32) -> String {
+    unsafe {
+        let pw = libc::getpwuid(uid);
+        if pw.is_null() {
+            uid.to_string()
+        } else {
+            std::ffi::CStr::from_ptr((*pw).pw_name)
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+}
+
+/// Our own account, the Unix shape of `%USERNAME%`: the real UID of this process.
+#[cfg(unix)]
+fn our_account() -> String {
+    account_name(unsafe { libc::getuid() })
+}
+
+/// When a live PID was created, for the identity check in front of the force
+/// kill: boot time plus the process's start ticks. `None` when either side is
+/// unavailable — the caller then skips the kill rather than guessing.
+#[cfg(unix)]
+fn process_created_ms(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+    let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+    if rest.len() < 20 {
+        return None;
+    }
+    let starttime: u64 = rest[19].parse().ok()?;
+    let boot = proc_boot_ms()?;
+    Some(boot + starttime * 1000 / clock_ticks_per_sec())
+}
+
+/// Liveness by signal 0. ESRCH means the PID is gone; anything else — including
+/// EPERM, which proves the process exists — means something is there, and
+/// "cannot tell" must never read as "dead" in the grace-wait loop.
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// Force a process tree down once the graceful window has expired. Hosts this
+/// shell spawned lead their own process group (`process_group(0)`), so one
+/// group-directed SIGKILL takes the whole tree; a Host started from a terminal
+/// has no group of its own, and the failed group call falls back to a /proc
+/// parent→child walk so no descendant is spared.
+#[cfg(unix)]
+fn force_kill_tree(pid: u32) {
+    if unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) } == 0 {
+        return;
+    }
+    // Fallback: walk descendants by PPID and kill each one.
+    let mut queue = vec![pid];
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(pid);
+    while let Some(current) = queue.pop() {
+        let entries = match std::fs::read_dir("/proc") {
+            Ok(entries) => entries,
+            Err(_) => return,
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let name = entry.file_name().into_string().unwrap_or_default();
+            let Ok(child) = name.parse::<u32>() else {
+                continue;
+            };
+            if seen.contains(&child) {
+                continue;
+            }
+            let stat = match std::fs::read_to_string(format!("/proc/{child}/stat")) {
+                Ok(stat) => stat,
+                Err(_) => continue,
+            };
+            let close = match stat.rfind(')') {
+                Some(close) => close,
+                None => continue,
+            };
+            let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+            if rest.len() < 2 || rest[1].parse::<u32>().ok() != Some(current) {
+                continue;
+            }
+            seen.insert(child);
+            queue.push(child);
+            unsafe { libc::kill(child as libc::pid_t, libc::SIGKILL) };
+        }
+    }
 }
 
 /// Last-writer-wins across the state root. One Host per `$DSH_HOME` is what the
@@ -1106,9 +1472,238 @@ fn retire_other_hosts(state: &ServerState, own_roots: &dyn Fn() -> Vec<u32>) -> 
     retired
 }
 
-#[cfg(not(windows))]
-fn retire_other_hosts(_state: &ServerState, _own_roots: &dyn Fn() -> Vec<u32>) -> usize {
-    0
+/// The Unix shape of the takeover above — same decision chain, same log
+/// semantics, different mechanisms: /proc instead of CIM, signal 0 / group
+/// SIGINT instead of console Ctrl+C, the real UID instead of `%USERNAME%`.
+/// The one honestly different log line is the "live owner with no readable
+/// command line" case: on Windows that means a higher-integrity process, on
+/// Unix /proc hides command lines only under hidepid mounts, and a live-but-
+/// rowless PID is usually a zombie — both are "identity unverifiable, do not
+/// kill", so the branch keeps the same shape with Unix wording.
+#[cfg(unix)]
+fn retire_other_hosts(state: &ServerState, own_roots: &dyn Fn() -> Vec<u32>) -> usize {
+    if !takeover_enabled() {
+        push_log(state, "接管已关闭（DSH_TAURI_TAKEOVER=0），不动其它 host".into());
+        return 0;
+    }
+    let me = std::process::id();
+    let rows = match list_session_processes() {
+        Ok(rows) => rows,
+        Err(why) => {
+            // An empty result here would read exactly like "nothing to do".
+            push_log(state, format!("接管跳过：{why}；本轮不动任何进程"));
+            return 0;
+        }
+    };
+    // Our own tree, re-read rather than cached: the caller may hold the child
+    // lock (spawn) or not (a second launch), and the Host may be replaced while
+    // this runs.
+    let mine = own_pids(&rows, &own_roots());
+    // The roots did their one job. Left in place they would grant immunity to a
+    // recycled PID — and, through the parent→child walk, to its whole unrelated
+    // tree — which turns into "识别到 0 台" for a Host that really is there.
+    if let Ok(mut recent) = state.recent_children.lock() {
+        recent.clear();
+    }
+    let mut targets: Vec<(u32, Option<u64>)> = Vec::new();
+
+    let lock_path = board_lock_path();
+    let lock_owner = lock_path
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|body| parse_board_lock(&body));
+    if lock_owner.is_none() {
+        // The lock is the cheap, exact answer to "who holds the board". When it
+        // is absent or unreadable, that has to be in the log: otherwise a
+        // rename or a different state root turns the whole owner path dead, and
+        // the enumeration pass is left guessing from command lines alone.
+        match &lock_path {
+            Some(path) if path.exists() => push_log(
+                state,
+                format!("接管：任务板锁存在但读不到持有者：{}", path.display()),
+            ),
+            Some(path) => push_log(
+                state,
+                format!(
+                    "接管：任务板锁不在预期位置：{}（上一台可能没拿到板）",
+                    path.display()
+                ),
+            ),
+            None => push_log(state, "接管：无法确定状态根路径，跳过账本持有者检查".into()),
+        }
+    }
+    if let Some(owner) = &lock_owner {
+        if owner.pid != me && !mine.contains(&owner.pid) {
+            match rows.iter().find(|row| row.pid == owner.pid) {
+                // A dead owner needs nothing: the Host steals the stale lock. A
+                // live one with no row is an identity gap — /proc gave no
+                // command line for it (zombie, or a hidepid mount). Nothing is
+                // killed here: without the command line or the start time there
+                // is no way to tell our Host from a PID recycled into something
+                // else.
+                None => {
+                    if process_alive(owner.pid) {
+                        push_log(
+                            state,
+                            format!(
+                                "接管受阻：账本里的 host（PID {}）存活，但本程序读不到它的命令行（进程可能已是僵尸，或 /proc 被 hidepid 挂载隐藏）。身份无法确认，不强杀。",
+                                owner.pid
+                            ),
+                        );
+                    }
+                }
+                Some(row) => {
+                    let stale = match (owner.started_at_ms, row.created_ms) {
+                        (Some(recorded), Some(actual)) => {
+                            if recorded.abs_diff(actual) < START_TIME_TOLERANCE_MS {
+                                false
+                            } else {
+                                push_log(
+                                    state,
+                                    format!(
+                                        "接管跳过：账本记录的 PID {} 启动时间不符（记录 {recorded}，实际 {actual}，可能 PID 已被复用）",
+                                        owner.pid
+                                    ),
+                                );
+                                true
+                            }
+                        }
+                        _ => {
+                            push_log(
+                                state,
+                                format!("接管跳过：无法核对账本里的 PID {} 启动时间", owner.pid),
+                            );
+                            true
+                        }
+                    };
+                    if stale {
+                        // Leave it to the enumerated pass, which matches on the
+                        // command line instead of on a PID we cannot vouch for.
+                    } else if !is_dsh_host_row(&row.name, &row.cmdline) {
+                        push_log(
+                            state,
+                            format!(
+                                "接管跳过：账本里的 PID {} 不像 DSH host（{}）",
+                                owner.pid,
+                                host_rejection_reason(&row.name, &row.cmdline)
+                            ),
+                        );
+                    } else {
+                        targets.push((owner.pid, row.created_ms));
+                    }
+                }
+            }
+        }
+    }
+
+    let enumerated = rows.len();
+    for row in &rows {
+        if row.pid == me
+            || mine.contains(&row.pid)
+            || targets.iter().any(|(pid, _)| *pid == row.pid)
+        {
+            continue;
+        }
+        if is_dsh_host_row(&row.name, &row.cmdline) {
+            targets.push((row.pid, row.created_ms));
+        }
+    }
+
+    push_log(
+        state,
+        format!("接管：枚举 {enumerated} 个进程，识别到 {} 台其它 host", targets.len()),
+    );
+    if targets.is_empty() {
+        // Almost-matches verbatim: a takeover that finds nothing otherwise looks
+        // identical to a machine that never ran a second Host.
+        let near: Vec<String> = rows
+            .iter()
+            .filter(|row| row.cmdline.to_ascii_lowercase().contains("bin.js"))
+            .map(|row| {
+                let cut: String = row.cmdline.chars().take(80).collect();
+                format!("{} {} (会话 {}): {}", row.pid, row.name, row.session, cut)
+            })
+            .collect();
+        if !near.is_empty() {
+            push_log(
+                state,
+                format!(
+                    "接管：命令行含 bin.js 的进程 {} 个，但都不像 host：{}",
+                    near.len(),
+                    near.join(" ｜ ")
+                ),
+            );
+        }
+        return 0;
+    }
+
+    // Another user's Host is none of our business, however exact the match.
+    let ours = our_account();
+    let pids: Vec<u32> = targets.iter().map(|(pid, _)| *pid).collect();
+    let owners = process_owners(&pids);
+    targets.retain(|(pid, _)| match owners.get(pid) {
+        Some(user) if user.eq_ignore_ascii_case(&ours) => true,
+        Some(user) => {
+            push_log(state, format!("接管跳过：PID {pid} 属于账户 {user}，不是 {ours}"));
+            false
+        }
+        None => {
+            push_log(state, format!("接管跳过：读不到 PID {pid} 的所属账户，不动手"));
+            false
+        }
+    });
+    if targets.is_empty() {
+        return 0;
+    }
+
+    for (pid, _) in &targets {
+        if request_graceful_exit(*pid) {
+            push_log(state, format!("接管 DSH 服务：已向 PID {pid} 的进程组发送 SIGINT"));
+        } else {
+            push_log(
+                state,
+                format!(
+                    "接管 DSH 服务：PID {pid} 收不到定向 SIGINT，只能强制结束，它的清理不会运行"
+                ),
+            );
+        }
+    }
+    let deadline = Instant::now() + GRACEFUL_EXIT_TIMEOUT;
+    let mut retired = 0usize;
+    while Instant::now() < deadline && targets.iter().any(|(pid, _)| process_alive(*pid)) {
+        thread::sleep(Duration::from_millis(100));
+    }
+    for (pid, created) in &targets {
+        if !process_alive(*pid) {
+            retired += 1;
+            continue;
+        }
+        // A PID that died inside the grace window can already belong to a new,
+        // unrelated process; the creation time captured at enumeration is the
+        // only thing that says so, so the SIGKILL waits for that check.
+        match (*created, process_created_ms(*pid)) {
+            (Some(want), Some(actual)) => {
+                if want.abs_diff(actual) >= START_TIME_TOLERANCE_MS {
+                    push_log(
+                        state,
+                        format!("接管：PID {pid} 启动时间已变（{want} → {actual}），PID 已被复用，跳过强杀"),
+                    );
+                    continue;
+                }
+            }
+            _ => {
+                push_log(state, format!("接管：无法核对 PID {pid} 的启动时间，跳过强杀"));
+                continue;
+            }
+        }
+        force_kill_tree(*pid);
+        push_log(
+            state,
+            format!("接管：PID {pid} 未在 {:?} 内退出，已强制结束", GRACEFUL_EXIT_TIMEOUT),
+        );
+        retired += 1;
+    }
+    retired
 }
 
 /// Set while a retake is running, so a second (or third) launch cannot stack
@@ -1255,6 +1850,26 @@ pub fn spawn_server(app: AppHandle, state: &ServerState) {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     }
+    // Unix counterpart: `process_group(0)` makes the child a group leader, so
+    // `request_graceful_exit` / `force_kill_tree` can signal the whole launch
+    // chain with one `kill(-pid, …)` and never touch this process. PDEATHSIG is
+    // the orphan guard: a SIGTERM'd shell gives the host a bounded teardown,
+    // and the Err below (exec'd child that failed to apply it) exits the child
+    // immediately, which the watchdog then logs as "server exited".
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+        unsafe {
+            cmd.pre_exec(|| {
+                let rc = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                if rc != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -1370,9 +1985,17 @@ fn request_graceful_exit(pid: u32) -> bool {
     win::send_ctrl_c(pid)
 }
 
-#[cfg(not(windows))]
-fn request_graceful_exit(_pid: u32) -> bool {
-    false
+/// Same intent, different mechanism: the host is spawned with its own process
+/// group (see `spawn_server`), so a group-wide SIGINT reaches every child the
+/// launch chain produced; the direct signal is the fallback for a host that
+/// somehow lost its group.
+#[cfg(unix)]
+fn request_graceful_exit(pid: u32) -> bool {
+    if unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGINT) } == 0 {
+        return true;
+    }
+    let result = unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) } == 0;
+    result
 }
 
 #[cfg(windows)]
@@ -1838,6 +2461,7 @@ mod tests {
         assert!(!mine.contains(&99), "an unrelated subtree stays fair game");
     }
 
+    #[cfg(windows)]
     #[test]
     fn takeover_targets_only_real_dsh_web_hosts() {
         // the two real shapes of a Host command line
@@ -1853,6 +2477,7 @@ mod tests {
         assert!(dsh_host_script("node cli/lib/ubin.js web").is_none());
     }
 
+    #[cfg(windows)]
     #[test]
     fn drive_relative_and_device_path_shapes_are_classified_consistently() {
         // `d:bin.js` is drive-relative: unverifiable against any harness layout.
@@ -1866,6 +2491,7 @@ mod tests {
         assert!(!is_dsh_host_row("node.exe", r#"node \?\C:\definitely\not\here\bin.js web"#));
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_relative_host_command_line_is_still_a_host() {
         // The shape a developer gets from a checkout: `node apps/cli/lib/bin.js
@@ -1884,6 +2510,7 @@ mod tests {
         assert!(!host_rejection_reason("cmd.exe", "node serve.js").is_empty());
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_script_gate_and_the_image_gate_both_have_to_pass() {
         // The file has to be named `bin.js` itself: a *suffix* (`fake-bin.js`) is
@@ -2128,6 +2755,164 @@ mod tests {
         // dev layout (tests run from src-tauri, checkout walk reaches it).
         let plan = launch_plan(4321);
         assert!(plan.is_ok(), "launch_plan: {:?}", plan.err());
+    }
+
+    // === Unix twin tests ===
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_host_gates_recognize_real_bin_js_paths() {
+        // absolute paths to a real bin.js
+        let dir = std::env::temp_dir().join("dsh-tauri-unix-test");
+        std::fs::create_dir_all(&dir).expect("temp dir must be creatable");
+        let script = dir.join("bin.js");
+        std::fs::write(&script, "// unix test").expect("temp file must be writable");
+        // dsh_host_script extracts the path; is_dsh_host_row checks existence
+        assert!(dsh_host_script(&format!("node {} web", script.display())).is_some());
+        assert!(is_dsh_host_row("node", &format!("node {} web", script.display())));
+
+        // nonexistent absolute path
+        assert!(dsh_host_script("node /definitely/not/here/bin.js web").is_some()); // extracts path
+        assert!(!is_dsh_host_row("node", "node /definitely/not/here/bin.js web")); // but fails existence check
+
+        // relative path (apps/cli/lib/bin.js)
+        assert!(dsh_host_script("node apps/cli/lib/bin.js web").is_some());
+
+        // other relative path
+        assert!(dsh_host_script("node other/script.js web").is_none());
+
+        // wrong image
+        assert!(dsh_host_script("mynode bin.js web").is_none());
+
+        // web-server / webhook-server (not whole `web` arg)
+        assert!(dsh_host_script("node bin.js web-server").is_none());
+        assert!(dsh_host_script("node bin.js webhook-server").is_none());
+
+        // ubin.js (suffix match, not exact)
+        assert!(dsh_host_script("node cli/lib/ubin.js web").is_none());
+
+        // PATH dump (fragment with : separator): the extractor may hand back the
+        // fragment (same loose extraction as Windows), but the row gate must
+        // reject it — `script_kind` sees the `:` and calls it NotAPath.
+        assert!(!is_dsh_host_row("node", "env PATH=/usr/bin:/x/cli/lib/bin.js web"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_process_sweep_lists_self_and_detects_dead_pid() {
+        // Self appears in the sweep
+        let pid = std::process::id();
+        let rows = list_session_processes().expect("process enumeration must succeed");
+        assert!(rows.iter().any(|r| r.pid == pid), "self must appear in process list");
+
+        // Dead PID: spawn and reap a short-lived process, then probe
+        let mut child = Command::new("/bin/true").stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn /bin/true");
+        let dead_pid = child.id();
+        let _ = child.wait();
+        assert!(!process_alive(dead_pid), "reaped process must not be alive");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_stat_delims_slice_comm_cleanly() {
+        // The enumeration once sliced `get(1..close)`, which grabbed the pid
+        // digits and the open paren ("89023 (MainThread") — no comm ever
+        // matched RUNTIMES, so the takeover was blind on every Unix host.
+        let cases = [
+            ("123 (MainThread) S 1 0 0", "MainThread"),
+            ("7 (weird(name)) S 0 0", "weird(name)"),
+            ("9 (a b) S 0 0", "a b"),
+            ("1234567 (node) R 1 2 3", "node"),
+        ];
+        for (line, want) in cases {
+            let (open, close) = stat_delims(line).expect("delimiters must parse");
+            assert_eq!(&line[open + 1..close], want, "comm slice of {line:?}");
+        }
+        assert_eq!(stat_delims("no parens here"), None);
+        assert_eq!(stat_delims("12 ) (34"), None, "close before open is unparseable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_sweep_names_by_exe_image_not_renamed_comm() {
+        // The RUNTIMES gate compares the row's `name` against the executable
+        // image name (the Unix counterpart of the CIM `Name`). comm is only a
+        // thread name and applications rename it — the reference machine's live
+        // DSH host reports comm "MainThread" while its exe is node. A shell
+        // child renames its own comm here; the sweep must still report the exe
+        // image. Under the old comm-based derivation this row read "MainThread"
+        // and the takeover would have been blind to exactly such a host.
+        let script = "printf MainThread > /proc/self/comm; sleep 5";
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn renamed child");
+        // Wait until the rename has landed, so the enumeration cannot race it.
+        let mut renamed = false;
+        for _ in 0..50 {
+            let comm = std::fs::read_to_string(format!("/proc/{}/comm", child.id()))
+                .unwrap_or_default();
+            if comm.trim() == "MainThread" {
+                renamed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let expected = std::fs::read_link(format!("/proc/{}/exe", child.id()))
+            .ok()
+            .and_then(|exe| exe.file_name().map(|n| n.to_string_lossy().into_owned()));
+        let rows = list_session_processes().expect("process enumeration must succeed");
+        let name = rows
+            .iter()
+            .find(|r| r.pid == child.id())
+            .map(|r| r.name.clone());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            renamed,
+            "the child must rename its own comm for this test to mean anything"
+        );
+        let expected = expected.expect("the child's exe image must be readable");
+        assert_ne!(
+            name.as_deref(),
+            Some("MainThread"),
+            "the row must carry the exe image name, not the renamed comm"
+        );
+        assert_eq!(
+            name.as_deref(),
+            Some(expected.as_str()),
+            "the row's name must be the basename of /proc/<pid>/exe"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_group_sigint_terminates_sleep() {
+        use std::os::unix::process::CommandExt;
+        // Spawn `sleep 30` with process_group(0), send group SIGINT
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep with process_group");
+        let pid = child.id();
+        assert!(request_graceful_exit(pid), "group SIGINT must succeed");
+        // Wait up to 5 seconds for exit
+        for _ in 0..50 {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => thread::sleep(Duration::from_millis(100)),
+                Err(_) => panic!("try_wait failed"),
+            }
+        }
+        // Child should be gone or dying
+        let status = child.wait().expect("child must be reaped");
+        assert!(!status.success(), "sleep must be terminated by SIGINT");
     }
 }
 

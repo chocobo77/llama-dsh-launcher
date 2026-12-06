@@ -10,6 +10,9 @@ use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+// The installer-feed updater is registered Windows-only (see `run`); on Unix
+// the update chain belongs to the launcher, so the trait is never in scope.
+#[cfg(windows)]
 use tauri_plugin_updater::UpdaterExt;
 
 pub use server::ServerState;
@@ -83,8 +86,11 @@ const EBWEBVIEW_RECOVERY_CAP: u32 = 3;
 /// 看门狗不再重启，壳停在 splash 让用户可见并手动处理，避免无限「擦除→重启」循环
 /// 与 .bak 无上限累积（评审第二十轮第 1 条）。
 fn recovery_count_path() -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
-        .join("ai.deepseek.dsh.desktop.tauri")
+    #[cfg(windows)]
+    let base = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
+    #[cfg(unix)]
+    let base = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config");
+    base.join("ai.deepseek.dsh.desktop.tauri")
         .join("EBWebView-recovery-count")
 }
 
@@ -103,28 +109,40 @@ fn clear_recovery_count() {
     let _ = std::fs::remove_file(recovery_count_path());
 }
 
+/// WebView2 recovery is Windows-only (EBWebView is Edge WebView2's cache).
+/// On Unix, WebKitGTK has no equivalent cache corruption path; this is a no-op.
 fn recover_webview_if_requested() {
-    if std::env::var("DSH_RECOVER_WEBVIEW").as_deref() != Ok("1") {
-        return;
+    #[cfg(windows)]
+    {
+        if std::env::var("DSH_RECOVER_WEBVIEW").as_deref() != Ok("1") {
+            return;
+        }
+        std::env::remove_var("DSH_RECOVER_WEBVIEW");
+        let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+            return;
+        };
+        let eb = std::path::PathBuf::from(local)
+            .join("ai.deepseek.dsh.desktop.tauri")
+            .join("EBWebView");
+        if !eb.exists() {
+            return;
+        }
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let bak = eb.with_file_name(format!("EBWebView.bak-{ts}"));
+        match std::fs::rename(&eb, &bak) {
+            Ok(_) => eprintln!("recovered: EBWebView isolated to {}", bak.display()),
+            Err(e) => eprintln!("recovered: EBWebView isolate failed: {e}"),
+        }
     }
-    std::env::remove_var("DSH_RECOVER_WEBVIEW");
-    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
-        return;
-    };
-    let eb = std::path::PathBuf::from(local)
-        .join("ai.deepseek.dsh.desktop.tauri")
-        .join("EBWebView");
-    if !eb.exists() {
-        return;
-    }
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let bak = eb.with_file_name(format!("EBWebView.bak-{ts}"));
-    match std::fs::rename(&eb, &bak) {
-        Ok(_) => eprintln!("recovered: EBWebView isolated to {}", bak.display()),
-        Err(e) => eprintln!("recovered: EBWebView isolate failed: {e}"),
+    #[cfg(unix)]
+    {
+        if std::env::var("DSH_RECOVER_WEBVIEW").as_deref() == Ok("1") {
+            std::env::remove_var("DSH_RECOVER_WEBVIEW");
+            eprintln!("DSH_RECOVER_WEBVIEW: no-op on Unix (WebKitGTK has no EBWebView)");
+        }
     }
 }
 
@@ -415,12 +433,31 @@ fn tray_notice(text: &str) {
 
 fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
     let show = MenuItem::with_id(app.handle(), "show", "显示 DSH", true, None::<&str>)?;
-    let autostart = MenuItem::with_id(app.handle(), "autostart", "开机自动启动（切换）", true, None::<&str>)?;
-    let restart = MenuItem::with_id(app.handle(), "restart", "重启 DSH 服务", true, None::<&str>)?;
-    let hupdate = MenuItem::with_id(app.handle(), "hupdate", "检查 harness 更新…", true, None::<&str>)?;
-    let update = MenuItem::with_id(app.handle(), "update", "检查安装包更新…", true, None::<&str>)?;
     let quit = MenuItem::with_id(app.handle(), "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app.handle(), &[&show, &autostart, &restart, &hupdate, &update, &quit])?;
+
+    // Attach mode is a window-only guest of an external supervisor (the
+    // LlamaDSH Launcher): "重启 DSH 服务" would recreate a splash whose resume
+    // flag nobody consumes — the shell spawned no host to restart — and
+    // "开机自动启动" would boot a standalone shell at login that then fights
+    // the launcher for the DSH host. Keep just show/quit.
+    let attach = std::env::var_os("DSH_TAURI_ATTACH_URL").is_some();
+    let menu = if attach {
+        Menu::with_items(app.handle(), &[&show, &quit])?
+    } else {
+        let autostart = MenuItem::with_id(app.handle(), "autostart", "开机自动启动（切换）", true, None::<&str>)?;
+        let restart = MenuItem::with_id(app.handle(), "restart", "重启 DSH 服务", true, None::<&str>)?;
+
+        #[cfg(windows)]
+        let hupdate = MenuItem::with_id(app.handle(), "hupdate", "检查 harness 更新…", true, None::<&str>)?;
+        #[cfg(windows)]
+        let update = MenuItem::with_id(app.handle(), "update", "检查安装包更新…", true, None::<&str>)?;
+
+        #[cfg(windows)]
+        let menu = Menu::with_items(app.handle(), &[&show, &autostart, &restart, &hupdate, &update, &quit])?;
+        #[cfg(unix)]
+        let menu = Menu::with_items(app.handle(), &[&show, &autostart, &restart, &quit])?;
+        menu
+    };
 
     let icon = app
         .default_window_icon()
@@ -437,7 +474,9 @@ fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
             "show" => show_app(app),
             "autostart" => toggle_autostart(app),
             "restart" => manual_restart(app),
+            #[cfg(windows)]
             "hupdate" => check_harness_update(app, true),
+            #[cfg(windows)]
             "update" => check_update(app, true),
             "quit" => request_quit(app),
             _ => {}
@@ -484,8 +523,16 @@ pub fn run() {
         .any(|a| a == "--autostart" || a == "--hidden");
     HIDDEN_START.store(hidden, Ordering::Relaxed);
 
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+    let mut builder = tauri::Builder::default();
+    // Attach mode takes no single-instance seat at all — not merely an
+    // early-returning callback: on Linux the plugin retires every launch
+    // after the first (the secondary forwards its args over D-Bus and then
+    // exits), so registering it would make a second attach window impossible,
+    // and it would also steal the seat from a standalone shell. Multiple
+    // attach windows are a feature: the shell is a window-only guest with no
+    // state root of its own to defend.
+    if std::env::var_os("DSH_TAURI_ATTACH_URL").is_none() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             // A second launch means "give this machine DSH now": focus the
             // window and retake the state root. Focusing alone would leave an
             // already-running instance (possibly one started with
@@ -504,7 +551,18 @@ pub fn run() {
                 return;
             }
             server::retake_state_root(app);
-        }))
+        }));
+    }
+    // The installer-feed updater is Windows-only: on Unix the update chain
+    // belongs to the launcher (harness git updates stay available via
+    // `check_harness_update`, which is honest there), and an unregistered
+    // plugin would make `updater_builder` fail anyway — `check_update`
+    // answers with a plain log line on Unix instead.
+    #[cfg(windows)]
+    {
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    }
+    let app = builder
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--autostart"]),
@@ -520,7 +578,6 @@ pub fn run() {
                 )
                 .build(),
         )
-        .plugin(tauri_plugin_updater::Builder::new().build())
         // Update results are reported in a native dialog: the status log only
         // reaches the splash window, so a tray-only report looked like a dead
         // menu entry whenever the main window was open.
@@ -544,16 +601,29 @@ pub fn run() {
                 }
             }
 
-            // Start on the splash so the user always sees real startup
-            // progress; hidden (autostart) launches stay in the tray.
-            let hidden_now = HIDDEN_START.load(Ordering::Relaxed);
-            log_app(app.handle(), format!("startup hidden_start={hidden_now}"));
-            if !hidden_now {
-                create_splash_window(app.handle(), (1280.0, 860.0), true)?;
-            }
+            // Attach mode: DSH_TAURI_ATTACH_URL set → window-only, no spawn/supervise.
+            // This lets an external supervisor (e.g. LlamaDSH Launcher) retain full
+            // lifecycle control while the shell is just a WebKitGTK display.
+            if let Ok(url) = std::env::var("DSH_TAURI_ATTACH_URL") {
+                log_app(app.handle(), format!("attach mode: DSH_TAURI_ATTACH_URL={url}"));
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    // Open main window directly with the attached URL
+                    if let Err(e) = create_main_window(&handle, &url, (1280.0, 860.0)) {
+                        log_app(&handle, format!("attach main window failed: {e}"));
+                    }
+                });
+            } else {
+                // Normal mode: splash + supervise chain
+                let hidden_now = HIDDEN_START.load(Ordering::Relaxed);
+                log_app(app.handle(), format!("startup hidden_start={hidden_now}"));
+                if !hidden_now {
+                    create_splash_window(app.handle(), (1280.0, 860.0), true)?;
+                }
 
-            let handle = app.handle().clone();
-            std::thread::spawn(move || supervise(&handle));
+                let handle = app.handle().clone();
+                std::thread::spawn(move || supervise(&handle));
+            }
 
             // Support/E2E hook: `DSH_TAURI_UPDATE_CHECK=1` runs the same
             // update flow as the tray entry a few seconds after startup,
@@ -774,6 +844,9 @@ fn request_quit(app: &AppHandle) {
 
 const UPDATE_TITLE: &str = "DSH 更新";
 /// How long an update check may take before it is reported as a timeout.
+/// Windows-only: the installer-feed updater (and its only users,
+/// `updater_from`/`explain_update_error`) does not exist on Unix.
+#[cfg(windows)]
 const UPDATE_TIMEOUT_SECS: u64 = 30;
 
 /// One update flow at a time, across both entries (installer feed and
@@ -1072,6 +1145,7 @@ fn update_confirm(app: &AppHandle, text: impl Into<String>) -> bool {
 /// Turn an updater error into something a user can act on. The configured
 /// endpoint is still a placeholder, and "error decoding response body" alone
 /// reads like a bug in the shell rather than a feed that does not exist yet.
+#[cfg(windows)]
 fn explain_update_error(e: &tauri_plugin_updater::Error) -> String {
     let raw = e.to_string();
     let lower = raw.to_lowercase();
@@ -1092,6 +1166,7 @@ fn explain_update_error(e: &tauri_plugin_updater::Error) -> String {
 /// point at its own feed without rebuilding:
 /// `DSH_TAURI_UPDATE_ENDPOINT=https://host/feeds/win-x64/latest.json`
 /// (comma separated for several).
+#[cfg(windows)]
 fn updater_from(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
     let mut builder = app
         .updater_builder()
@@ -1116,6 +1191,28 @@ fn updater_from(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, String
 /// runs headless: it logs and installs without a dialog nobody is there to
 /// answer.
 fn check_update(app: &AppHandle, interactive: bool) {
+    // Unix: the installer-feed updater plugin is deliberately not registered
+    // (the Linux update chain belongs to the launcher), so there is no feed to
+    // check — answer honestly instead of failing inside `updater_builder`.
+    // The harness git flow remains available via `check_harness_update`.
+    #[cfg(unix)]
+    {
+        let text = "Linux 侧不提供安装包自更新：DSH 更新链归启动器管理。";
+        log_app(app, format!("检查安装包更新（interactive={interactive}）：{text}"));
+        if interactive {
+            update_notice(app, text);
+        }
+        return;
+    }
+    #[cfg(windows)]
+    check_update_installer_feed(app, interactive);
+}
+
+/// The Windows installer-feed flow, split out so the Unix answer above is the
+/// whole function there: one click checks the feed and, when a release is
+/// found, asks before downloading and installing.
+#[cfg(windows)]
+fn check_update_installer_feed(app: &AppHandle, interactive: bool) {
     let Some(_slot) = UpdateSlot::acquire() else {
         log_app(app, "已有更新流程在进行，忽略本次触发".to_string());
         return;
@@ -1176,6 +1273,7 @@ fn check_update(app: &AppHandle, interactive: bool) {
     });
 }
 
+#[cfg(windows)]
 async fn install_update(
     app: &AppHandle,
     update: tauri_plugin_updater::Update,

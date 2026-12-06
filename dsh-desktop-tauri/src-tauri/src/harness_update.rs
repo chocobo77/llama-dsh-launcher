@@ -144,21 +144,37 @@ pub fn harness_root() -> Option<PathBuf> {
 /// git.exe discovery: PATH first, then the standard Git for Windows spots,
 /// so a machine with git installed but not on PATH still works.
 pub fn git_exe() -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(path) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path) {
-            candidates.push(dir.join("git.exe"));
+    #[cfg(windows)]
+    {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(path) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path) {
+                candidates.push(dir.join("git.exe"));
+            }
         }
+        for base in [
+            "C:\\Program Files\\Git",
+            "C:\\Program Files (x86)\\Git",
+        ] {
+            let base = PathBuf::from(base);
+            candidates.push(base.join("cmd").join("git.exe"));
+            candidates.push(base.join("bin").join("git.exe"));
+        }
+        candidates.into_iter().find(|p| p.is_file())
     }
-    for base in [
-        "C:\\Program Files\\Git",
-        "C:\\Program Files (x86)\\Git",
-    ] {
-        let base = PathBuf::from(base);
-        candidates.push(base.join("cmd").join("git.exe"));
-        candidates.push(base.join("bin").join("git.exe"));
+    #[cfg(unix)]
+    {
+        // Unix: just use PATH lookup for plain `git`
+        if let Ok(path) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path) {
+                let candidate = dir.join("git");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
     }
-    candidates.into_iter().find(|p| p.is_file())
 }
 
 /// Run one git command in `dir`, capturing stdout+stderr.
@@ -629,18 +645,38 @@ pub fn bootstrap(root: &Path, log: &dyn Fn(String)) -> Result<String, String> {
 /// Where pnpm lives for this harness: the deployed node dir ships corepack
 /// shims next to node.exe; a PATH pnpm is the fallback.
 fn pnpm_for(root: &Path) -> Option<PathBuf> {
-    let own = root.join("node").join("pnpm.cmd");
-    if own.is_file() {
-        return Some(own);
-    }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(path) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path) {
-            candidates.push(dir.join("pnpm.cmd"));
-            candidates.push(dir.join("pnpm.exe"));
+    #[cfg(windows)]
+    {
+        let own = root.join("node").join("pnpm.cmd");
+        if own.is_file() {
+            return Some(own);
         }
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(path) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path) {
+                candidates.push(dir.join("pnpm.cmd"));
+                candidates.push(dir.join("pnpm.exe"));
+            }
+        }
+        candidates.into_iter().find(|p| p.is_file())
     }
-    candidates.into_iter().find(|p| p.is_file())
+    #[cfg(unix)]
+    {
+        // Unix: node/bin/pnpm (corepack shim), or PATH pnpm
+        let own = root.join("node").join("bin").join("pnpm");
+        if own.is_file() {
+            return Some(own);
+        }
+        if let Ok(path) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path) {
+                let candidate = dir.join("pnpm");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
 }
 
 /// One rebuild step with streamed output. `extra_path` puts the harness node
@@ -697,9 +733,13 @@ where
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    // PATH precedence: <harness>\node first, then the inherited PATH.
+    // PATH precedence: <harness>/node first, then the inherited PATH.
     let inherited = std::env::var("PATH").unwrap_or_default();
-    cmd.env("PATH", format!("{};{}", extra_path.display(), inherited));
+    #[cfg(windows)]
+    let sep = ";";
+    #[cfg(unix)]
+    let sep = ":";
+    cmd.env("PATH", format!("{}{sep}{}", extra_path.display(), inherited));
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -893,7 +933,7 @@ fn local_patches_candidates(root: &Path) -> Vec<PathBuf> {
     if let Some(parent) = root.parent() {
         out.push(parent.join("harness-patches"));
     }
-    // Dev layout: <DSH>\dsh-desktop-tauri\src-tauri\target\release\<exe> → <DSH>.
+    // Dev layout: <DSH>/dsh-desktop-tauri/src-tauri/target/release/<exe> → <DSH>.
     if let Ok(exe) = std::env::current_exe() {
         let mut next = exe.parent().map(|p| p.to_path_buf());
         for _ in 0..6 {
@@ -903,6 +943,7 @@ fn local_patches_candidates(root: &Path) -> Vec<PathBuf> {
         }
     }
     // This deployment's documented home (UPDATE-RULE-REQUEST.md §4).
+    #[cfg(windows)]
     out.push(PathBuf::from(r"D:\code\DSH\harness-patches"));
     out
 }
@@ -1027,6 +1068,7 @@ mod tests {
         assert!(!v.contains("OK"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn patch_candidates_probe_checkout_sibling_and_documented_home() {
         let c = local_patches_candidates(Path::new(r"D:\Program files\deepseek-harness"));
