@@ -1154,19 +1154,72 @@ def _open_external(url):
         return False
 
 
+def _dsh_shell_binary():
+    """桌面壳(dsh-desktop-tauri)二进制探测: $LLAMADSH_DSH_SHELL → ~/.local/bin →
+    仓库开发树 target/release。找不到/不可执行返回 None(调用方回退浏览器)。
+    不做版本协商 —— attach 模式的协议只有一个环境变量, 新旧壳都认。"""
+    candidates = []
+    env_p = (os.environ.get("LLAMADSH_DSH_SHELL") or "").strip()
+    if env_p:
+        candidates.append(env_p)
+    candidates.append(os.path.expanduser("~/.local/bin/dsh-desktop-tauri"))
+    candidates.append(os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        os.pardir, "dsh-desktop-tauri", "target", "release", "dsh-desktop-tauri"))
+    for c in candidates:
+        try:
+            if c and os.path.isfile(c) and os.access(c, os.X_OK):
+                return c
+        except Exception:
+            continue
+    return None
+
+
+def _open_dsh(url):
+    """桌面壳优先打开 DSH(attach 模式), 不可用/拉起失败回退系统浏览器。
+
+    返回 (opened, via), via ∈ {"shell", "browser"} —— 日志/响应用来说明实际通道。
+    URL(可能带启动令牌)只经环境变量 DSH_TAURI_ATTACH_URL 传给壳进程: cmdline
+    全局可读(/proc/pid/cmdline), environ 仅同用户可读, 与启动器自身同信任级;
+    令牌绝不进 argv/返回值/日志(壳自身日志另经 redact_secrets 脱敏)。壳的
+    stdout/stderr 落 ~/.dsh_launcher_logs/dsh_shell.log 供排障; 拉起后 0.5s
+    存活检查捕捉"缺库/不兼容立即退出"—— 死了就回退浏览器, 不让用户对着没
+    动静的桌面干等。"""
+    shell = _dsh_shell_binary()
+    if shell is not None:
+        try:
+            os.makedirs(applog.LOG_DIR, exist_ok=True)
+            with open(os.path.join(applog.LOG_DIR, "dsh_shell.log"), "ab") as lf:
+                p = subprocess.Popen(
+                    [shell], stdin=subprocess.DEVNULL, stdout=lf, stderr=lf,
+                    env={**os.environ, "DSH_TAURI_ATTACH_URL": url},
+                    start_new_session=True)
+            time.sleep(0.5)   # 立即死亡探测: 坏二进制 <0.1s 就退; 健康 attach 壳不会自退
+            if p.poll() is None:
+                return True, "shell"
+        except Exception:
+            pass  # 拉起失败(权限/OSError) → 浏览器兜底, 端点不炸
+    return _open_external(url), "browser"
+
+
 def api_open_dsh(_):
-    """与 Windows 版 OpenDsh_Click 同语义: 由程序把 DSH 首页交系统默认浏览器。
+    """与 Windows 版 OpenDsh_Click 同语义: 由程序把 DSH 首页交桌面壳(attach 模式,
+    优先)或系统浏览器(兜底), 响应带 via 字段说明实际通道。
 
     令牌墙(交接项4): 本会话由启动器 spawn 且 boot log 有令牌横幅时, 用带 `?token=` 的 URL
-    打开(越过登录墙); 接管/外部 DSH 或横幅未落盘则回退裸 URL。令牌只经 `_open_external`
-    服务端开浏览器, **不**进返回值/日志 —— 响应里的 url 给前端展示用, 带令牌会进 WebKit2
+    打开(越过登录墙); 接管/外部 DSH 或横幅未落盘则回退裸 URL。令牌只经服务端通道交给
+    打开方 —— 壳走环境变量(仅同用户可读), 浏览器兜底沿用既有 webbrowser/xdg-open 口径;
+    **不**进返回值/日志 —— 响应里的 url 给前端展示用, 带令牌会进 WebKit2
     历史/缓存与 run.log, 等于把凭据摊给用户可粘贴的地方。"""
     url, had_token = DSH.dsh_web_url()
-    opened = _open_external(url)
+    opened, via = _open_dsh(url)
     bare = "http://127.0.0.1:%d" % DSH_PORT
-    HUB.log("[DSH] %s Web: %s%s" % ("已交系统浏览器打开" if opened else "打开失败", bare,
-             "(已附启动令牌)" if had_token else ""))
-    return {"url": bare, "opened": opened, "token_appended": had_token}
+    if opened:
+        verb = "已用桌面壳打开" if via == "shell" else "已交系统浏览器打开"
+    else:
+        verb = "打开失败"
+    HUB.log("[DSH] %s Web: %s%s" % (verb, bare, "(已附启动令牌)" if had_token else ""))
+    return {"url": bare, "opened": opened, "token_appended": had_token, "via": via}
 
 
 _SHUTDOWN_LATCH = threading.Lock()
@@ -1935,13 +1988,15 @@ def api_health(_):
     # 本轮刚判"跟踪对象已死"的, 同一轮就能把端口上的新实例接上, 不用再等 5s)。
     _live_takeover_dsh(retake_phase=False)
     _live_takeover_llama()
-    # 就绪自动开一次浏览器(启动命令带 --no-open, 由面板掌握这次打开; Windows TryAutoOpenWeb 同语义)。
+    # 就绪自动打开一次(桌面壳优先, 浏览器兜底; 启动命令带 --no-open, 由面板掌握这次
+    # 打开; Windows TryAutoOpenWeb 同语义)。
     # v1.4.5 WebReadyProbe 门控: 进程在 ≠ host 就绪, HTTP 有应答(含 401)才开 ——
-    # 提前弹出的只会是"无法访问"的标签页。20s 仍无应答则放弃并说明(不静默永挂)。
-    # 令牌墙(交接项4): 自动打开要带 dsh 的启动令牌, 否则新浏览器/清 cookie 的会话撞
-    # "连接到此 Host" 登录墙。令牌在 boot log 横幅里, 与 host 就绪几乎同时落盘; 万一探针
+    # 提前弹出的只会是"无法访问"的窗口。20s 仍无应答则放弃并说明(不静默永挂)。
+    # 令牌墙(交接项4): 自动打开要带 dsh 的启动令牌, 否则新会话撞"连接到此 Host"
+    # 登录墙。令牌在 boot log 横幅里, 与 host 就绪几乎同时落盘; 万一探针
     # 先就绪、横幅还没刷进文件, 就再等一轮(复用 _dsh_auto_open_tries 计数, 封顶≈25s),
-    # 实在取不到才回退裸 URL(与修前同, 不是倒退)。令牌只进 _open_external, 绝不进这行日志。
+    # 实在取不到才回退裸 URL(与修前同, 不是倒退)。令牌只进 _open_dsh(壳的环境变量/
+    # 浏览器兜底), 绝不进这行日志。
     global _dsh_auto_open_pending, _dsh_auto_open_tries
     if _dsh_auto_open_pending and DSH.status.startswith("running") and DSH.running:
         if _dsh_web_ready_probe() is True:
@@ -1949,10 +2004,11 @@ def api_health(_):
             if had_token or _dsh_auto_open_tries >= 4:
                 _dsh_auto_open_pending = False
                 _dsh_auto_open_tries = 0
-                opened = _open_external(url)
-                HUB.log("[DSH] 就绪, %s系统浏览器: http://127.0.0.1:%d%s"
-                        % ("已打开" if opened else "尝试打开", DSH_PORT,
-                           "(已附启动令牌, 免登录墙)" if had_token else ""))
+                opened, via = _open_dsh(url)
+                HUB.log("[DSH] 就绪, %s: http://127.0.0.1:%d%s"
+                        % (("已用桌面壳打开" if via == "shell" else "已交系统浏览器打开")
+                           if opened else "尝试打开",
+                           DSH_PORT, "(已附启动令牌, 免登录墙)" if had_token else ""))
             else:
                 _dsh_auto_open_tries += 1   # host 就绪但令牌横幅未落盘: 等下一轮再解析
         else:

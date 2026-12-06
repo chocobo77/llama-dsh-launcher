@@ -6737,6 +6737,99 @@ check("_migrate_extras 不迁旧 soname 库(残留随 .old 删除, 不再逐次�
       and os.path.isfile(os.path.join(_old47, "libggml-base.so.0.28.0")),
       str(sorted(os.listdir(_new47))))
 
+# ---------------------------------------------------------------- §48 DSH 桌面壳接入 --
+# main._open_dsh(桌面壳优先/浏览器兜底)的行为级断言 + 令牌墙。假壳脚本(env/argv 落盘取证)
+# + monkeypatch main._dsh_shell_binary/_open_external/main.DSH.dsh_web_url, finally 全量还原;
+# 不碰真壳二进制、不碰真 DSH。48.1 用真探测函数(env 候选最优先, 本机就算装了真壳也不影响);
+# 48.5 反向对照: 把 _open_dsh 还原成旧行为(纯浏览器), 48.1 的三条件必翻假 —— 证明 48.1
+# 真打在新路径上, 不是空转。
+_tok48 = "faketoken48xyz"
+_url48 = "http://127.0.0.1:3080/?token=" + _tok48
+_bare48 = "http://127.0.0.1:3080"
+_dump48 = os.path.join(_tmp, "env48.dump")
+_argv48 = os.path.join(_tmp, "argv48.dump")
+_fake_shell48 = os.path.join(_tmp, "fake-shell48.sh")
+with open(_fake_shell48, "w", encoding="utf-8") as _fh48:
+    _fh48.write("#!/bin/sh\nenv > '" + _dump48 + "'\n")
+    _fh48.write("printf '%s\\n' \"$@\" > '" + _argv48 + "'\n")
+    _fh48.write("sleep 2\n")
+os.chmod(_fake_shell48, 0o755)
+_nonexec48 = os.path.join(_tmp, "nonexec-shell48")
+with open(_nonexec48, "w", encoding="utf-8") as _fh48:
+    _fh48.write("#!/bin/sh\nexit 0\n")
+os.chmod(_nonexec48, 0o644)   # 存在但无执行位 → Popen PermissionError(root 下同样 EACCES)
+
+_calls48 = []
+_real48 = {"open_ext": main._open_external, "detect": main._dsh_shell_binary,
+           "open_dsh": main._open_dsh, "url": main.DSH.dsh_web_url}
+_oldshell48 = os.environ.get("LLAMADSH_DSH_SHELL")
+main._open_external = lambda url: (_calls48.append(url), True)[1]
+main.DSH.dsh_web_url = lambda: (_url48, True)
+os.environ["LLAMADSH_DSH_SHELL"] = _fake_shell48
+try:
+    # 48.1 壳优先: 真探测(env 候选命中)→ 假壳被拉起, 带令牌 URL 只经环境变量
+    #      DSH_TAURI_ATTACH_URL 送达, argv 为空(令牌不进 cmdline), 浏览器未被调。
+    _r48a = main.api_open_dsh({})
+    _dump48_txt = open(_dump48, encoding="utf-8", errors="replace").read() if os.path.isfile(_dump48) else ""
+    _argv48_txt = open(_argv48, encoding="utf-8", errors="replace").read() if os.path.isfile(_argv48) else ""
+    check("§48.1 桌面壳优先: attach env 收到带令牌 URL, argv 干净, 未走浏览器",
+          _r48a.get("opened") is True and _r48a.get("via") == "shell"
+          and ("DSH_TAURI_ATTACH_URL=" + _url48) in _dump48_txt
+          and _calls48 == [] and _argv48_txt.strip() == "",
+          str((_r48a, _calls48, _argv48_txt[:60]))[:200])
+    _calls48.clear()
+
+    # 48.2 兜底: 探测不到壳(返回 None)→ 带完整 URL 交浏览器, 端点不炸。
+    main._dsh_shell_binary = lambda: None
+    _r48b = main.api_open_dsh({})
+    check("§48.2 无壳: 回退系统浏览器(完整 URL), 端点正常返回",
+          _r48b.get("opened") is True and _r48b.get("via") == "browser"
+          and _calls48 == [_url48],
+          str((_r48b, _calls48))[:200])
+    _calls48.clear()
+
+    # 48.3 拉起失败: 二进制存在但不可执行 → PermissionError 被静默接住, 仍回退浏览器。
+    main._dsh_shell_binary = lambda: _nonexec48
+    _t48c = main._open_dsh(_url48)
+    check("§48.3 壳存在但不可执行: 拉起失败不抛, 回退浏览器",
+          _t48c == (True, "browser") and _calls48 == [_url48],
+          str((_t48c, _calls48))[:200])
+    _calls48.clear()
+
+    # 48.4 令牌墙(行为级): open/dsh 之后响应与新增日志行只有裸 URL, 令牌值绝不出现。
+    #      _last_line 清空防去重吞行(吞了的话"新行含裸 URL"断言会空转成假绿)。
+    main._dsh_shell_binary = lambda: None
+    main.HUB._last_line = ""
+    _lastseq48 = main.HUB.ring[-1][0] if main.HUB.ring else 0
+    _nrun48 = len(main.HUB.run)
+    _r48d = main.api_open_dsh({})
+    _newring48 = [t for (_s48, _l48, t) in main.HUB.ring if _s48 > _lastseq48]
+    _newrun48 = list(main.HUB.run)[_nrun48:]
+    _blob48 = json.dumps(_r48d, ensure_ascii=False) + "\n".join(_newring48 + _newrun48)
+    check("§48.4 令牌墙: open/dsh 响应与新增日志行只含裸 URL, 令牌值不出现",
+          _r48d.get("url") == _bare48 and _tok48 not in _blob48
+          and any(_bare48 in t for t in _newring48),
+          str((_r48d, _newring48[-1:]))[:200])
+    _calls48.clear()
+
+    # 48.5 反向对照: 把 _open_dsh 还原为旧行为(纯浏览器)→ 48.1 的三条件必翻假
+    #      (via≠shell / env dump 不再更新 / 走了浏览器), 证明 48.1 打的是新路径。
+    os.remove(_dump48)
+    main._open_dsh = lambda url: (main._open_external(url), "browser")
+    _t48e = main._open_dsh(_url48)
+    check("§48.5 反向对照: 旧路径(纯浏览器)使 §48.1 三条件全不成立",
+          _t48e[1] != "shell" and not os.path.isfile(_dump48) and _calls48 == [_url48],
+          str((_t48e, _calls48))[:200])
+finally:
+    main._open_external = _real48["open_ext"]
+    main._dsh_shell_binary = _real48["detect"]
+    main._open_dsh = _real48["open_dsh"]
+    main.DSH.dsh_web_url = _real48["url"]
+    if _oldshell48 is None:
+        os.environ.pop("LLAMADSH_DSH_SHELL", None)
+    else:
+        os.environ["LLAMADSH_DSH_SHELL"] = _oldshell48
+
 shutil.rmtree(_SELFTEST_HOME, ignore_errors=True)
 shutil.rmtree(_tmp, ignore_errors=True)
 
