@@ -1197,8 +1197,16 @@ def _open_dsh(url):
             time.sleep(0.5)   # 立即死亡探测: 坏二进制 <0.1s 就退; 健康 attach 壳不会自退
             if p.poll() is None:
                 return True, "shell"
-        except Exception:
-            pass  # 拉起失败(权限/OSError) → 浏览器兜底, 端点不炸
+            # 即死留痕(审查修): stderr 已重定向进 dsh_shell.log, 这里补一条 run.log
+            # 记录退出码——否则排障只看见"已交系统浏览器", 不知壳被试过且秒退。
+            HUB.log("[DSH] 桌面壳拉起后立即退出(rc=%s), 详见 dsh_shell.log, 已回退系统浏览器"
+                    % p.returncode)
+        except Exception as e:
+            # 拉起失败(权限/OSError) → 浏览器兜底, 端点不炸; 但留痕不再零线索
+            # (审查修)。异常文本只含路径/errno, 不含 env 值——令牌安全, HUB.log
+            # 自身另过脱敏。
+            HUB.log("[DSH] 桌面壳拉起失败 (%s: %s), 已回退系统浏览器"
+                    % (type(e).__name__, e))
     return _open_external(url), "browser"
 
 

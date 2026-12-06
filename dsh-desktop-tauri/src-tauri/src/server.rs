@@ -1146,14 +1146,29 @@ fn process_owners(pids: &[u32]) -> std::collections::HashMap<u32, String> {
 
 #[cfg(unix)]
 fn account_name(uid: u32) -> String {
+    // getpwuid_r, not getpwuid: the plain form returns a pointer into a static
+    // buffer that this process's other threads (tokio, tray, supervise) may
+    // overwrite between the call and the dereference — a latent race in a
+    // multi-threaded shell. The reentrant form fills our own storage; an entry
+    // too large for the buffer degrades to ERANGE → the numeric uid, which
+    // still compares equal to itself (the same-account filter stays consistent
+    // and a mismatched pair only ever lands on "skip", never on "kill").
+    const BUFSZ: usize = 2048;
+    let mut pw: std::mem::MaybeUninit<libc::passwd> = std::mem::MaybeUninit::uninit();
+    let mut buf = [0 as libc::c_char; BUFSZ];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(uid, pw.as_mut_ptr(), buf.as_mut_ptr(), BUFSZ, &mut result)
+    };
+    if rc != 0 || result.is_null() {
+        return uid.to_string();
+    }
     unsafe {
-        let pw = libc::getpwuid(uid);
-        if pw.is_null() {
+        let name = (*result).pw_name;
+        if name.is_null() {
             uid.to_string()
         } else {
-            std::ffi::CStr::from_ptr((*pw).pw_name)
-                .to_string_lossy()
-                .into_owned()
+            std::ffi::CStr::from_ptr(name).to_string_lossy().into_owned()
         }
     }
 }
@@ -1193,7 +1208,8 @@ fn process_alive(pid: u32) -> bool {
 /// shell spawned lead their own process group (`process_group(0)`), so one
 /// group-directed SIGKILL takes the whole tree; a Host started from a terminal
 /// has no group of its own, and the failed group call falls back to a /proc
-/// parent→child walk so no descendant is spared.
+/// parent→child walk — descendants first, the root itself last — so no member
+/// of the tree is spared.
 #[cfg(unix)]
 fn force_kill_tree(pid: u32) {
     if unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) } == 0 {
@@ -1233,6 +1249,14 @@ fn force_kill_tree(pid: u32) {
             unsafe { libc::kill(child as libc::pid_t, libc::SIGKILL) };
         }
     }
+    // The root itself: the walk above only ever kills *children* (the root is
+    // pre-inserted into `seen`, and no process in the tree has it as parent),
+    // so a Host that ignores SIGINT and has no group of its own used to
+    // survive the "force kill" while the log claimed it was gone — still
+    // holding the board lock against the Host about to start. Kill it last:
+    // killing it first would reparent its children to init/subreaper and the
+    // ppid walk would lose them.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
 }
 
 /// Last-writer-wins across the state root. One Host per `$DSH_HOME` is what the
@@ -2913,6 +2937,42 @@ mod tests {
         // Child should be gone or dying
         let status = child.wait().expect("child must be reaped");
         assert!(!status.success(), "sleep must be terminated by SIGINT");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_force_kill_tree_fallback_takes_the_root_too() {
+        // The fallback path (no process group of its own → the group-directed
+        // kill fails with ESRCH and the /proc walk is the only mechanism) must
+        // take the root itself, not only its descendants: a Host that ignores
+        // SIGINT used to survive the "force kill" while the takeover log
+        // claimed it was gone, still holding the board lock. Spawned without
+        // process_group(0), so kill(-pid) cannot succeed and the walk is
+        // exercised for real. Negative control by construction: without the
+        // trailing root kill this test hangs out its 5s window and fails.
+        let mut child = Command::new("/bin/sleep")
+            .arg("300")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep root");
+        let pid = child.id();
+        force_kill_tree(pid);
+        let mut reaped = false;
+        for _ in 0..50 {
+            if let Ok(Some(_)) = child.try_wait() {
+                reaped = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        // Cleanup either way; the assert below is the verdict.
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            reaped,
+            "force_kill_tree must take the root itself, not only its descendants"
+        );
     }
 }
 

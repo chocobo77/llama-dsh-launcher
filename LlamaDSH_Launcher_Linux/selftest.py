@@ -6788,12 +6788,34 @@ try:
           str((_r48b, _calls48))[:200])
     _calls48.clear()
 
-    # 48.3 拉起失败: 二进制存在但不可执行 → PermissionError 被静默接住, 仍回退浏览器。
+    # 48.3 拉起失败: 二进制存在但不可执行 → PermissionError 被接住, 仍回退浏览器,
+    #      且 run.log 留下原因(审查修: 不再零线索; 异常文本不含令牌, seq 过滤取本轮新行)。
     main._dsh_shell_binary = lambda: _nonexec48
+    _lastseq48b = main.HUB.ring[-1][0] if main.HUB.ring else 0
     _t48c = main._open_dsh(_url48)
-    check("§48.3 壳存在但不可执行: 拉起失败不抛, 回退浏览器",
-          _t48c == (True, "browser") and _calls48 == [_url48],
-          str((_t48c, _calls48))[:200])
+    _newring48b = [t for (_s48b, _l48b, t) in main.HUB.ring if _s48b > _lastseq48b]
+    check("§48.3 壳存在但不可执行: 拉起失败不抛, 回退浏览器, 且留痕(无令牌)",
+          _t48c == (True, "browser") and _calls48 == [_url48]
+          and any(("桌面壳拉起失败" in t and "PermissionError" in t) for t in _newring48b)
+          and all(_tok48 not in t for t in _newring48b),
+          str((_t48c, _newring48b[-1:]))[:200])
+    _calls48.clear()
+
+    # 48.3b 即死留痕(审查修的另一半): 壳 0.5s 内退出 → run.log 记 rc 并回退浏览器。
+    #       假壳立即 exit 3; 直调 _open_dsh 所以新行只有 rc 留痕一条(浏览器桩不打日志)。
+    _die48 = os.path.join(_tmp, "die-shell48.sh")
+    with open(_die48, "w", encoding="utf-8") as _fh48:
+        _fh48.write("#!/bin/sh\nexit 3\n")
+    os.chmod(_die48, 0o755)
+    main._dsh_shell_binary = lambda: _die48
+    _lastseq48c = main.HUB.ring[-1][0] if main.HUB.ring else 0
+    _t48c2 = main._open_dsh(_url48)
+    _newring48c = [t for (_s48c, _l48c, t) in main.HUB.ring if _s48c > _lastseq48c]
+    check("§48.3b 壳即死: rc 留痕且回退浏览器, 新行无令牌",
+          _t48c2 == (True, "browser") and _calls48 == [_url48]
+          and any(("桌面壳拉起后立即退出" in t and "rc=3" in t) for t in _newring48c)
+          and all(_tok48 not in t for t in _newring48c),
+          str((_t48c2, _newring48c[-1:]))[:200])
     _calls48.clear()
 
     # 48.4 令牌墙(行为级): open/dsh 之后响应与新增日志行只有裸 URL, 令牌值绝不出现。
