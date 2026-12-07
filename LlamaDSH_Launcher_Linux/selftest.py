@@ -6875,6 +6875,29 @@ try:
     _g2 = _r48g2.get("ok") is False and main.current_profile()[1].get("DshOpenVia") == "shell"
     check("§48.7 dsh/open-via: 合法值写方案生效, 非法值拒绝不写",
           _g1 and _g2, str((_r48g1, _r48g2))[:200])
+
+    # 48.8 强制 shell: 按钮显式传 via, 覆盖界面方式=Web——壳被拉起(env 落盘取证)。
+    # 48.9 强制 browser: 覆盖界面方式=shell——不探壳(删 dump 后断言不重写)。
+    _prof48f["DshOpenVia"] = "web"
+    if os.path.isfile(_dump48):
+        os.remove(_dump48)
+    _calls48.clear()
+    _r48h = main.api_open_dsh({"via": "shell"})
+    _dump48_h = os.path.isfile(_dump48)
+    check("§48.8 强制 shell: 覆盖界面方式=Web, 壳被拉起(env 送达)",
+          _r48h.get("via") == "shell" and _dump48_h and _calls48 == []
+          and ("DSH_TAURI_ATTACH_URL=" + _url48) in open(_dump48, encoding="utf-8", errors="replace").read(),
+          str((_r48h, _calls48))[:200])
+    _calls48.clear()
+    _prof48f["DshOpenVia"] = "shell"
+    if os.path.isfile(_dump48):
+        os.remove(_dump48)
+    _r48i = main.api_open_dsh({"via": "browser"})
+    check("§48.9 强制 browser: 覆盖界面方式=shell, 不探壳",
+          _r48i.get("via") == "browser" and _calls48 == [_url48]
+          and not os.path.isfile(_dump48),
+          str((_r48i, _calls48))[:200])
+    _calls48.clear()
 finally:
     if _had48f:
         _prof48f["DshOpenVia"] = _old48f

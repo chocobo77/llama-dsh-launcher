@@ -62,6 +62,9 @@ button.smallClear { width: 26px; padding: 2px 0; font-size: 11px; }
   padding: 7px 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .card .lbl { color: var(--muted); font-size: 12px; }
 .btnrow { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+/* 界面方式下拉(与 打开 Web/打开桌面壳 同排): 不带 emoji(🖥 在本机字体是方框),
+   比按钮窄一档, 三控件同排尽量不挤换行; 高度与 .sz122 按钮齐平(border-box) */
+.selvia { width: 96px; height: 30px; padding: 0 8px; font-size: 13px; }
 .fill { flex: 1 1 120px; min-width: 60px; }
 
 /* ---------- 左栏浏览器式标签 ---------- */

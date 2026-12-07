@@ -232,22 +232,16 @@ function collectProfile() {
   });
 }
 
-/* 界面方式(🖥 桌面壳 / 🌐 Web): 真源在服务端方案字段 DshOpenVia(open/dsh 与就绪自动
-   打开都读它), 前端只负责回显与回写; 按钮标签跟随选择——选着桌面壳却显示「打开 Web」
-   会误导。回写失败把选择器拨回已生效值, 不让 UI 与服务端失配。 */
+/* 界面方式(桌面壳 / Web): 真源在服务端方案字段 DshOpenVia, 仅影响启动/重启 DSH 后的
+   自动打开; 手动打开走「打开 Web」「打开桌面壳」两个固定通道按钮, 不受本选择影响
+   (按钮标签恒定——选着桌面壳却显示「打开 Web」或反之都会误导)。回写失败把选择器
+   拨回已生效值, 不让 UI 与服务端失配。 */
 let _dshOpenViaApplied = "shell";
 function applyDshOpenViaUi(via) {
   via = via === "web" ? "web" : "shell";
   _dshOpenViaApplied = via;
   const sel = $("selDshOpenVia");
   if (sel && sel.value !== via) sel.value = via;
-  const btn = $("btnOpenDsh");
-  if (btn) {
-    btn.textContent = via === "web" ? "🌐 打开 Web" : "🖥 打开桌面壳";
-    btn.title = via === "web"
-      ? "用系统浏览器打开 DSH 界面(http://127.0.0.1:3080)。"
-      : "用桌面壳(attach 窗口)打开 DSH 界面(http://127.0.0.1:3080); 壳不可用时自动回退浏览器。";
-  }
 }
 
 function applyProfile(p) {
@@ -2569,9 +2563,22 @@ function wire() {
   $("btnOpenDsh").onclick = async () => {
     // 主窗口是 WebKit2 客户端, 弹窗会被吞掉 → 优先让服务端交系统默认浏览器;
     // 服务端交不出去(无桌面/无浏览器)时才回落到前端 window.open(浏览器模式下可用)。
+    // via 固定 browser: 本按钮是 Web 通道, 不受界面方式下拉影响。
     try {
-      const r = await api("open/dsh");
+      const r = await api("open/dsh", { via: "browser" });
       if (!r.opened && r.url && !window.open(r.url, "_blank")) {
+        showNotice("打不开浏览器, 请手动访问 " + r.url, true);
+      }
+    } catch (e) { showNotice("打开 DSH 失败: " + e.message, true); }
+  };
+  $("btnOpenDshShell").onclick = async () => {
+    // 固定 shell 通道: 壳不可用/拉起失败时服务端回退浏览器——必须明说, 不能让用户
+    // 对着「点了壳却开了浏览器」猜(审查教训)。
+    try {
+      const r = await api("open/dsh", { via: "shell" });
+      if (r.opened && r.via === "browser") {
+        showNotice("桌面壳不可用, 已回退系统浏览器", false);
+      } else if (!r.opened && r.url && !window.open(r.url, "_blank")) {
         showNotice("打不开浏览器, 请手动访问 " + r.url, true);
       }
     } catch (e) { showNotice("打开 DSH 失败: " + e.message, true); }

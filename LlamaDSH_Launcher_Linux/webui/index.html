@@ -223,11 +223,12 @@
           </div>
           <div class="statusrow"><span id="lblDshStatus" class="status st-stop">● 已停止</span></div>
           <div class="btnrow">
-            <select id="selDshOpenVia" class="sz122" title="界面方式: 🖥 桌面壳=attach 窗口挂到启动器管理的 host(dsh-desktop-tauri, 纯显示, 不另起监督); 🌐 Web=系统浏览器。就绪自动打开同按此选择; 桌面壳不可用/拉起失败自动回退浏览器。">
-              <option value="shell">🖥 桌面壳</option>
-              <option value="web">🌐 Web</option>
+            <select id="selDshOpenVia" class="selvia" title="界面方式(仅影响启动/重启 DSH 后的自动打开): 桌面壳=attach 窗口挂到启动器管理的 host(dsh-desktop-tauri, 纯显示, 不另起监督); Web=系统浏览器。手动打开走旁边两个按钮, 不受本选择影响。">
+              <option value="shell">桌面壳</option>
+              <option value="web">Web</option>
             </select>
-            <button id="btnOpenDsh" class="sz122" title="打开 DSH 界面(http://127.0.0.1:3080), 桌面壳优先, 无壳时交系统浏览器。常驻可用;host 未运行时窗口会显示无法连接。">🌐 打开 Web</button>
+            <button id="btnOpenDsh" class="sz122" title="用系统浏览器打开 DSH 界面(http://127.0.0.1:3080)。常驻可用;host 未运行时窗口会显示无法连接。">🌐 打开 Web</button>
+            <button id="btnOpenDshShell" class="sz122" title="用桌面壳(attach 窗口)打开 DSH 界面(http://127.0.0.1:3080); 壳不可用/拉起失败时回退系统浏览器并提示。">打开桌面壳</button>
             <button id="btnRebuildDsh" class="sz122" title="pnpm clean + 全量重建；运行中会先停，完成后自动启动。">🔨 重建 DSH</button>
           </div>
         </div>

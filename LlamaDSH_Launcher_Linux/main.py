@@ -1184,8 +1184,12 @@ def _dsh_open_via():
     return "web" if str((prof or {}).get("DshOpenVia") or "").strip().lower() == "web" else "shell"
 
 
-def _open_dsh(url):
+def _open_dsh(url, force=None):
     """桌面壳优先打开 DSH(attach 模式), 不可用/拉起失败回退系统浏览器。
+
+    force: "shell"/"browser" 强制本次通道(前端「打开桌面壳」「打开 Web」两按钮各显式
+    传一个, 不受界面方式下拉影响); None 按当前方案 DshOpenVia(界面方式, 仅影响
+    启动/重启后的自动打开; 旧脚本不传参同走此支)。
 
     返回 (opened, via), via ∈ {"shell", "browser"} —— 日志/响应用来说明实际通道。
     URL(可能带启动令牌)只经环境变量 DSH_TAURI_ATTACH_URL 传给壳进程: cmdline
@@ -1194,9 +1198,8 @@ def _open_dsh(url):
     stdout/stderr 落 ~/.dsh_launcher_logs/dsh_shell.log 供排障; 拉起后 0.5s
     存活检查捕捉"缺库/不兼容立即退出"—— 死了就回退浏览器, 不让用户对着没
     动静的桌面干等。"""
-    if _dsh_open_via() == "web":
-        # 界面方式=Web: 连壳都不探, 直接交系统浏览器——确定性通道, 与显式选择一致
-        # (手动打开与就绪自动打开走同一闸)。
+    if force == "browser" or (force is None and _dsh_open_via() == "web"):
+        # 强制 browser 或界面方式=Web: 连壳都不探, 直接交系统浏览器——确定性通道。
         return _open_external(url), "browser"
     shell = _dsh_shell_binary()
     if shell is not None:
@@ -1223,17 +1226,21 @@ def _open_dsh(url):
     return _open_external(url), "browser"
 
 
-def api_open_dsh(_):
-    """与 Windows 版 OpenDsh_Click 同语义: 由程序把 DSH 首页交桌面壳(attach 模式,
-    优先)或系统浏览器(兜底), 响应带 via 字段说明实际通道。
+def api_open_dsh(body):
+    """与 Windows 版 OpenDsh_Click 同语义: 由程序把 DSH 首页交桌面壳(attach 模式)
+    或系统浏览器, 响应带 via 字段说明实际通道。请求体可带 `{"via":"shell"|"browser"}`
+    强制本次通道(前端两按钮各传一个); 缺失/非法值跟随界面方式 DshOpenVia。
 
     令牌墙(交接项4): 本会话由启动器 spawn 且 boot log 有令牌横幅时, 用带 `?token=` 的 URL
     打开(越过登录墙); 接管/外部 DSH 或横幅未落盘则回退裸 URL。令牌只经服务端通道交给
     打开方 —— 壳走环境变量(仅同用户可读), 浏览器兜底沿用既有 webbrowser/xdg-open 口径;
     **不**进返回值/日志 —— 响应里的 url 给前端展示用, 带令牌会进 WebKit2
     历史/缓存与 run.log, 等于把凭据摊给用户可粘贴的地方。"""
+    force = str((body or {}).get("via") or "").strip().lower()
+    if force not in ("shell", "browser"):
+        force = None   # 缺失/非法: 跟随界面方式(自动打开链与旧脚本走此支)
     url, had_token = DSH.dsh_web_url()
-    opened, via = _open_dsh(url)
+    opened, via = _open_dsh(url, force)
     bare = "http://127.0.0.1:%d" % DSH_PORT
     if opened:
         verb = "已用桌面壳打开" if via == "shell" else "已交系统浏览器打开"
