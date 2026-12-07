@@ -6763,6 +6763,16 @@ _calls48 = []
 _real48 = {"open_ext": main._open_external, "detect": main._dsh_shell_binary,
            "open_dsh": main._open_dsh, "url": main.DSH.dsh_web_url}
 _oldshell48 = os.environ.get("LLAMADSH_DSH_SHELL")
+_name48f, _prof48f = main.current_profile()   # 界面方式字段恢复用(隔离 HOME 内, 不写真配置)
+# 物化进 CONFIG: 当前方案不在 Profiles 时 current_profile 返回的是临时 default dict,
+# 写它等于写进 detached 对象, 服务端读不到(48.6 首跑翻红的根因)。
+_profs48 = main.CONFIG.get("Profiles")
+if not isinstance(_profs48, dict):
+    _profs48 = {}
+    main.CONFIG["Profiles"] = _profs48
+_profs48.setdefault(_name48f, _prof48f)
+_had48f = "DshOpenVia" in _prof48f
+_old48f = _prof48f.get("DshOpenVia")
 main._open_external = lambda url: (_calls48.append(url), True)[1]
 main.DSH.dsh_web_url = lambda: (_url48, True)
 os.environ["LLAMADSH_DSH_SHELL"] = _fake_shell48
@@ -6842,7 +6852,34 @@ try:
     check("§48.5 反向对照: 旧路径(纯浏览器)使 §48.1 三条件全不成立",
           _t48e[1] != "shell" and not os.path.isfile(_dump48) and _calls48 == [_url48],
           str((_t48e, _calls48))[:200])
+
+    # 48.6 界面方式=Web(DshOpenVia): 有壳也不走壳——不探壳(env dump 不写)、完整 URL
+    #      交浏览器; open/dsh 与自动打开读同一字段, 服务端单源。
+    main._open_dsh = _real48["open_dsh"]
+    main._dsh_shell_binary = lambda: _fake_shell48
+    _prof48f["DshOpenVia"] = "web"
+    if os.path.isfile(_dump48):
+        os.remove(_dump48)
+    _calls48.clear()
+    _r48f = main.api_open_dsh({})
+    check("§48.6 界面方式=Web: 有壳也只走浏览器(不探壳, 不写 env dump)",
+          _r48f.get("opened") is True and _r48f.get("via") == "browser"
+          and _calls48 == [_url48] and not os.path.isfile(_dump48),
+          str((_r48f, _calls48))[:200])
+    _calls48.clear()
+
+    # 48.7 dsh/open-via 端点: 合法值写方案并即时生效; 非法值拒绝且不写(fail-closed)。
+    _r48g1 = main.api_dsh_open_via({"via": "shell"})
+    _g1 = _r48g1.get("ok") is True and main.current_profile()[1].get("DshOpenVia") == "shell"
+    _r48g2 = main.api_dsh_open_via({"via": "banana"})
+    _g2 = _r48g2.get("ok") is False and main.current_profile()[1].get("DshOpenVia") == "shell"
+    check("§48.7 dsh/open-via: 合法值写方案生效, 非法值拒绝不写",
+          _g1 and _g2, str((_r48g1, _r48g2))[:200])
 finally:
+    if _had48f:
+        _prof48f["DshOpenVia"] = _old48f
+    else:
+        _prof48f.pop("DshOpenVia", None)
     main._open_external = _real48["open_ext"]
     main._dsh_shell_binary = _real48["detect"]
     main._open_dsh = _real48["open_dsh"]

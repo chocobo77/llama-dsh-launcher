@@ -1175,6 +1175,15 @@ def _dsh_shell_binary():
     return None
 
 
+def _dsh_open_via():
+    """界面方式(Linux 语义=显示通道): "web"=只走系统浏览器; 其余(缺失/非法值归一)=
+    桌面壳优先、浏览器兜底。字段是 Linux 独有的 DshOpenVia("shell"/"web"), 不复用
+    Windows 的 DshFront——那是宿主拓扑语义(0=壳自起 3090 host), 同名会被 Windows 侧
+    误读成拓扑; Windows 的 Extra 机制会把这个字段原样保留写回, 互不干扰。"""
+    _, prof = current_profile()
+    return "web" if str((prof or {}).get("DshOpenVia") or "").strip().lower() == "web" else "shell"
+
+
 def _open_dsh(url):
     """桌面壳优先打开 DSH(attach 模式), 不可用/拉起失败回退系统浏览器。
 
@@ -1185,6 +1194,10 @@ def _open_dsh(url):
     stdout/stderr 落 ~/.dsh_launcher_logs/dsh_shell.log 供排障; 拉起后 0.5s
     存活检查捕捉"缺库/不兼容立即退出"—— 死了就回退浏览器, 不让用户对着没
     动静的桌面干等。"""
+    if _dsh_open_via() == "web":
+        # 界面方式=Web: 连壳都不探, 直接交系统浏览器——确定性通道, 与显式选择一致
+        # (手动打开与就绪自动打开走同一闸)。
+        return _open_external(url), "browser"
     shell = _dsh_shell_binary()
     if shell is not None:
         try:
@@ -1228,6 +1241,22 @@ def api_open_dsh(_):
         verb = "打开失败"
     HUB.log("[DSH] %s Web: %s%s" % (verb, bare, "(已附启动令牌)" if had_token else ""))
     return {"url": bare, "opened": opened, "token_appended": had_token, "via": via}
+
+
+def api_dsh_open_via(body):
+    """界面方式切换(🖥 桌面壳 / 🌐 Web, 前端 selDshOpenVia): 写当前方案 DshOpenVia
+    并持久化; open/dsh 与就绪自动打开读该字段。非法值拒绝且不写(fail-closed: 宁可
+    保持旧通道, 不写进未知值)。语义与 Windows ComboDshFront 不同: Linux 宿主恒由
+    启动器起与管理, 壳只是 attach 窗口, 本字段只决定显示通道。"""
+    v = str((body or {}).get("via") or "").strip().lower()
+    if v not in ("shell", "web"):
+        return {"ok": False, "error": 'via 只接受 "shell" / "web"'}
+    name, prof = current_profile()
+    prof["DshOpenVia"] = v
+    CONFIG["Profiles"][name] = prof
+    persist_config()
+    HUB.log("[DSH] 界面方式已切换为: %s" % ("桌面壳" if v == "shell" else "Web(系统浏览器)"))
+    return {"ok": True, "via": v, "profile_name": name}
 
 
 _SHUTDOWN_LATCH = threading.Lock()
@@ -2266,6 +2295,7 @@ ROUTES = {
     ("logs/clear",): api_logs_clear,
     ("open/logs",): api_open_logs,
     ("open/dsh",): api_open_dsh,
+    ("dsh/open-via",): api_dsh_open_via,
     # quit 是契约里的正式端点名(与 Windows 侧同名同参数); shutdown 保留为别名,
     # 旧托盘/脚本还在 POST /api/shutdown, 删掉等于把它们打挂。
     ("quit",): api_shutdown,

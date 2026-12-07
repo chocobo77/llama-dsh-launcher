@@ -232,7 +232,26 @@ function collectProfile() {
   });
 }
 
+/* 界面方式(🖥 桌面壳 / 🌐 Web): 真源在服务端方案字段 DshOpenVia(open/dsh 与就绪自动
+   打开都读它), 前端只负责回显与回写; 按钮标签跟随选择——选着桌面壳却显示「打开 Web」
+   会误导。回写失败把选择器拨回已生效值, 不让 UI 与服务端失配。 */
+let _dshOpenViaApplied = "shell";
+function applyDshOpenViaUi(via) {
+  via = via === "web" ? "web" : "shell";
+  _dshOpenViaApplied = via;
+  const sel = $("selDshOpenVia");
+  if (sel && sel.value !== via) sel.value = via;
+  const btn = $("btnOpenDsh");
+  if (btn) {
+    btn.textContent = via === "web" ? "🌐 打开 Web" : "🖥 打开桌面壳";
+    btn.title = via === "web"
+      ? "用系统浏览器打开 DSH 界面(http://127.0.0.1:3080)。"
+      : "用桌面壳(attach 窗口)打开 DSH 界面(http://127.0.0.1:3080); 壳不可用时自动回退浏览器。";
+  }
+}
+
 function applyProfile(p) {
+  applyDshOpenViaUi(p.DshOpenVia);
   $("inModel").value = p.ModelPath || ""; $("inMtp").value = p.MtpPath || "";
   $("inMmproj").value = p.MmprojPath || ""; $("inMmprojUrl").value = p.MmprojUrl || "";
   $("chkNoMmprojOffload").checked = !!p.NoMmprojOffload;
@@ -2556,6 +2575,19 @@ function wire() {
         showNotice("打不开浏览器, 请手动访问 " + r.url, true);
       }
     } catch (e) { showNotice("打开 DSH 失败: " + e.message, true); }
+  };
+  $("selDshOpenVia").onchange = async () => {
+    const via = $("selDshOpenVia").value;
+    try {
+      await api("dsh/open-via", { via: via });
+      // 客户端镜像同步: collectProfile 以 PROF 为底 spread, 镜像陈旧会把旧值写回服务端。
+      if (typeof PROF === "object" && PROF) PROF.DshOpenVia = via;
+      if (CFG.Profiles && CFG.Profiles[CFG.CurrentProfile]) CFG.Profiles[CFG.CurrentProfile].DshOpenVia = via;
+      applyDshOpenViaUi(via);
+    } catch (e) {
+      showNotice("界面方式切换失败: " + (e.message || e), true);
+      applyDshOpenViaUi(_dshOpenViaApplied);
+    }
   };
   $("btnRebuildDsh").onclick = async () => {
     // 同 CS RebuildDsh_Click: 重建完成后**自动启动**(以前调的是 dsh/rebuild, 重建完就停在那里,
