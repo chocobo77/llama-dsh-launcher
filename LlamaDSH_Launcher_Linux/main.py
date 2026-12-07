@@ -1156,16 +1156,21 @@ def _open_external(url):
 
 def _dsh_shell_binary():
     """桌面壳(dsh-desktop-tauri)二进制探测: $LLAMADSH_DSH_SHELL → ~/.local/bin →
-    仓库开发树 target/release。找不到/不可执行返回 None(调用方回退浏览器)。
+    仓库开发树 src-tauri/target/release(cargo crate 根在 src-tauri/)。找不到/不可执行
+    返回 None(调用方回退浏览器)。
     不做版本协商 —— attach 模式的协议只有一个环境变量, 新旧壳都认。"""
     candidates = []
     env_p = (os.environ.get("LLAMADSH_DSH_SHELL") or "").strip()
     if env_p:
         candidates.append(env_p)
     candidates.append(os.path.expanduser("~/.local/bin/dsh-desktop-tauri"))
-    candidates.append(os.path.join(
+    # 构造时就 normpath: join 不折叠 os.pardir, 带字面 ".." 的原串要 kernel 真 traversal
+    # 才解得开(中间目录不存在即 ENOENT, isfile 假阴); 归一后 lexically 就对。
+    candidates.append(os.path.normpath(os.path.join(
         os.path.dirname(os.path.abspath(__file__)),
-        os.pardir, "dsh-desktop-tauri", "target", "release", "dsh-desktop-tauri"))
+        # cargo crate 根在 src-tauri/, 产物落 <repo>/dsh-desktop-tauri/src-tauri/target/release/
+        # (顶层 target/ 不存在)——少这一段曾致活体探测恒 None 静默回退(485ddbf 后真机坐实)。
+        os.pardir, "dsh-desktop-tauri", "src-tauri", "target", "release", "dsh-desktop-tauri")))
     for c in candidates:
         try:
             if c and os.path.isfile(c) and os.access(c, os.X_OK):

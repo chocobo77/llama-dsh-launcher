@@ -6522,6 +6522,10 @@ check("stop → _boot_log_owns=False(进程要没了, 别再拿这条横幅的�
 _tok45 = "http://127.0.0.1:3080/?token=SECRET45TOKEN"
 _captured45, _hublogs45 = [], []
 _real_open45, _real_log45, _real_dsh45 = main._open_external, main.HUB.log, main.DSH
+# 桩掉壳探测: 本夹具验的是浏览器通道令牌墙(壳通道归 §48)。不桩的话本机真壳
+# (探测链已修对 src-tauri 路径)会把 api_open_dsh 接走, _captured45 恒空→连崩两处。
+_real_detect45 = main._dsh_shell_binary
+main._dsh_shell_binary = lambda: None
 _dr45e = core.DshRunner(core.LogHub(), {"defs": []})
 _dr45e._boot_log_owns = True
 core.parse_dsh_boot_web_url = lambda *a, **k: _tok45
@@ -6547,10 +6551,13 @@ try:
 finally:
     core.parse_dsh_boot_web_url = _real_parse45
     main._open_external, main.HUB.log, main.DSH = _real_open45, _real_log45, _real_dsh45
+    main._dsh_shell_binary = _real_detect45
 
 # 45.5 api_health 就绪自动打开: 同样带令牌, 且令牌不进日志; 消费 pending
 _captured45h, _hublogs45h = [], []
 _real_open45h, _real_log45h, _real_dsh45h = main._open_external, main.HUB.log, main.DSH
+_real_detect45h = main._dsh_shell_binary   # 同 45.4: 验浏览器通道, 桩掉壳探测防真壳接走
+main._dsh_shell_binary = lambda: None
 _real_probe45h, _real_tkd45h, _real_tkl45h = (main._dsh_web_ready_probe,
                                               main._live_takeover_dsh, main._live_takeover_llama)
 _real_llama_st45h = main.LLAMA.status
@@ -6581,6 +6588,7 @@ finally:
     (main._dsh_web_ready_probe, main._live_takeover_dsh, main._live_takeover_llama) = \
         (_real_probe45h, _real_tkd45h, _real_tkl45h)
     main._dsh_auto_open_pending, main._dsh_auto_open_tries = _real_auto45h
+    main._dsh_shell_binary = _real_detect45h
 
 # 45.6 反向按块读(review 修): 横幅深埋大日志/正跨块边界都不能丢(整份 read 改按块扫, 语义不变)
 _tail45 = os.path.join(_tmp, "boot45_tail.log")
@@ -6898,6 +6906,34 @@ try:
           and not os.path.isfile(_dump48),
           str((_r48i, _calls48))[:200])
     _calls48.clear()
+
+    # 48.10 仓库开发树候选(行为级): cargo crate 根在 src-tauri/, 产物落
+    #       dsh-desktop-tauri/src-tauri/target/release/——旧探测路径少这一段, 活体
+    #       两候选皆空 → 探测恒 None 静默回退(真机坐实)。monkeypatch __file__ 指向
+    #       假仓库树 + HOME 换空目录(挡掉 ~/.local/bin 候选), 断言候选命中。
+    _repo48 = os.path.join(_tmp, "repo48")
+    _rel48 = os.path.join(_repo48, "dsh-desktop-tauri", "src-tauri", "target", "release", "dsh-desktop-tauri")
+    os.makedirs(os.path.dirname(_rel48))
+    with open(_rel48, "w", encoding="utf-8") as _fh48:
+        _fh48.write("#!/bin/sh\nexit 0\n")
+    os.chmod(_rel48, 0o755)
+    _oldfile48 = main.__file__
+    _oldhome48 = os.environ.get("HOME")
+    # 48.6 留下的桩会直接返回假壳(首跑翻红根因); 本条验真探测链, 先还原真函数。
+    main._dsh_shell_binary = _real48["detect"]
+    main.__file__ = os.path.join(_repo48, "LlamaDSH_Launcher_Linux", "main.py")
+    os.environ.pop("LLAMADSH_DSH_SHELL", None)
+    os.environ["HOME"] = os.path.join(_tmp, "home48")
+    try:
+        _found48 = main._dsh_shell_binary()
+        check("§48.10 仓库开发树候选命中 src-tauri/target/release 布局",
+              _found48 == _rel48, str(_found48)[:120])
+    finally:
+        main.__file__ = _oldfile48
+        if _oldhome48 is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = _oldhome48
 finally:
     if _had48f:
         _prof48f["DshOpenVia"] = _old48f
