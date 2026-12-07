@@ -263,6 +263,13 @@ fieldset.runctl legend { color: var(--bright); font-weight: 700; padding: 0 8px;
 .status.st-start { color: #f0883c; }
 .status.st-stop { color: var(--muted); }
 .status.st-fail { color: #da3633; }
+/* 状态行图标(2026-12-07): 与托盘 logo 同源同图(assets/icon48 拷贝)——mask 剪影 +
+   background 取 currentColor 随状态类染色, 替掉原文字圆点 ●; 剪影依赖 logo 的 alpha
+   通道(assets 图标 RGBA), 不染色时保持原图色系由背景色决定 */
+.status .st-ico { width: 14px; height: 14px; vertical-align: -2px; margin-right: 4px;
+  background: currentColor;
+  -webkit-mask: url("llamadsh-launcher.png") center / contain no-repeat;
+  mask: url("llamadsh-launcher.png") center / contain no-repeat; }
 .breakerRow { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .breakerLbl { margin-left: auto; font-weight: 700; color: var(--orange); }
 .tiny { font-size: 12px; color: var(--muted); }

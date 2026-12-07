@@ -664,16 +664,20 @@ async function pollLogs() {
 /* ============================ 服务状态轮询 ============================== */
 function setStatus(el, st) {
   const map = {
-    running: ["● 运行中", "st-run"], running_admin: ["● 运行中(提权)", "st-run"],
-    taken_over: ["● 接管运行中", "st-run"], starting: ["● 启动中...", "st-start"],
-    rebuilding: ["🔨 Rebuilding...", "st-start"], stopped: ["● 已停止", "st-stop"],
-    restarting: ["● 重启中…", "st-start"], stopping: ["● 停止中...", "st-start"],
-    failed: ["● 启动失败", "st-fail"], crashed: ["● 启动失败/崩溃", "st-fail"],
+    running: ["运行中", "st-run"], running_admin: ["运行中(提权)", "st-run"],
+    taken_over: ["接管运行中", "st-run"], starting: ["启动中...", "st-start"],
+    rebuilding: ["🔨 Rebuilding...", "st-start"], stopped: ["已停止", "st-stop"],
+    restarting: ["重启中…", "st-start"], stopping: ["停止中...", "st-start"],
+    failed: ["启动失败", "st-fail"], crashed: ["启动失败/崩溃", "st-fail"],
     // 进程还在(杀不掉, 常见于以 root 启动): 不能显示成"已停止", 也不能点亮 Start
     stop_failed: ["⚠ 停止失败(进程仍在)", "st-fail"],
   };
   const [t, c] = map[st] || map.stopped;
-  el.textContent = t; el.className = "status " + c;
+  el.className = "status " + c;
+  // 图标是固定 img(与托盘 logo 同源, mask 随状态类染色); 文字只写尾部文本节点——
+  // textContent 会连 img 一起抹掉(2026-12-07 状态行图标同步托盘改造)。
+  if (el.lastChild && el.lastChild.nodeType === 3) el.lastChild.nodeValue = t;
+  else el.appendChild(document.createTextNode(t));
 }
 let LAST_STATUS = null;
 function llamaBusyNow() {

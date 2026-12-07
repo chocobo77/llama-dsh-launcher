@@ -203,7 +203,7 @@
             <button id="btnLlamaStop" class="danger sz122" disabled>⏹ 停止 Llama</button>
             <button id="btnLlamaRestart" class="sz122" disabled title="停止后立即按当前参数重启。">⟳ 重启 Llama</button>
           </div>
-          <div class="statusrow"><span id="lblLlamaStatus" class="status st-stop">● 已停止</span></div>
+          <div class="statusrow"><span id="lblLlamaStatus" class="status st-stop"><img class="st-ico" src="llamadsh-launcher.png" alt="">已停止</span></div>
           <div class="breakerRow">
             <label><input type="checkbox" id="chkBreaker"> 🔒 显存熔断</label>
             <select id="comboBreakerType">
@@ -221,7 +221,7 @@
             <button id="btnDshStop" class="danger sz122" disabled>⏹ 停止 DSH</button>
             <button id="btnDshRestart" class="sz122" disabled title="全部停止后按当前界面方式重新拉起。">⟳ 重启 DSH</button>
           </div>
-          <div class="statusrow"><span id="lblDshStatus" class="status st-stop">● 已停止</span></div>
+          <div class="statusrow"><span id="lblDshStatus" class="status st-stop"><img class="st-ico" src="llamadsh-launcher.png" alt="">已停止</span></div>
           <div class="btnrow">
             <select id="selDshOpenVia" class="selvia" title="界面方式(仅影响启动/重启 DSH 后的自动打开): 桌面壳=attach 窗口挂到启动器管理的 host(dsh-desktop-tauri, 纯显示, 不另起监督); Web=系统浏览器。手动打开走旁边两个按钮, 不受本选择影响。">
               <option value="shell">桌面壳</option>

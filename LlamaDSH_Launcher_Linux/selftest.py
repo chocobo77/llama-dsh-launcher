@@ -6948,6 +6948,46 @@ finally:
     else:
         os.environ["LLAMADSH_DSH_SHELL"] = _oldshell48
 
+# ---------------------------------------------------------------- §49 状态行图标同源托盘 logo --
+# 状态行圆点 ● 换成托盘 logo 的 img(mask 染色随状态类): 源码串 + 文件同源断言
+# (webui 图字节 == assets 源图)。反向对照在测内做: 同一谓词对变异源(去 img/复原圆点/
+# 错图名)必须判假——证明谓词真在咬 wiring, 不是空转绿。
+_i49 = io.open("webui/index.html", encoding="utf-8").read()
+_js49 = io.open("webui/app.js", encoding="utf-8").read()
+_css49 = io.open("webui/style.css", encoding="utf-8").read()
+_png49 = os.path.join("webui", "llamadsh-launcher.png")
+_IMG49 = '<img class="st-ico" src="llamadsh-launcher.png" alt="">'
+
+
+def _s49_ok(html, js, css):
+    for lbl in ("lblLlamaStatus", "lblDshStatus"):
+        i = html.find('id="%s"' % lbl)
+        if i < 0:
+            return False
+        if _IMG49 not in html[i:html.find("</span>", i)]:
+            return False
+    if "el.textContent = t;" in js:           # textContent 会抹掉 img(带分号精确匹配:
+        return False                          #  :585 的 "= txt;" 是子串假阳, 首跑翻红根因)
+    if '"● 运行中"' in js or '"● 已停止"' in js:   # 圆点未摘 → 双图标
+        return False
+    if "st-ico" not in css or "llamadsh-launcher.png" not in css:
+        return False
+    return os.path.isfile(_png49)
+
+
+check("§49.1 状态行 img 接托盘 logo: 两行 wiring/mask 染色/圆点摘除/图文件在盘",
+      _s49_ok(_i49, _js49, _css49), "")
+check("§49.2 反向对照: 同谓词对变异源必判假(去 img/复原圆点/textContent 复活/错图名)",
+      not _s49_ok(_i49.replace(_IMG49, ""), _js49, _css49)
+      and not _s49_ok(_i49, _js49.replace('running: ["运行中"', 'running: ["● 运行中"'), _css49)
+      and not _s49_ok(_i49, _js49 + "\nel.textContent = t;", _css49)
+      and not _s49_ok(_i49, _js49, _css49.replace("llamadsh-launcher.png", "nope.png")),
+      "")
+_a49 = open(os.path.join("assets", "icon48.png"), "rb").read()
+_b49 = open(_png49, "rb").read() if os.path.isfile(_png49) else b""
+check("§49.3 同源: webui logo 字节 == assets/icon48.png(托盘源图, 非另画图)",
+      _b49 == _a49 and len(_a49) > 0, "len=%d/%d" % (len(_a49), len(_b49)))
+
 shutil.rmtree(_SELFTEST_HOME, ignore_errors=True)
 shutil.rmtree(_tmp, ignore_errors=True)
 
