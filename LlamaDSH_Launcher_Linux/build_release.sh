@@ -3,7 +3,13 @@
 set -e
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
 VER="$(grep -m1 'AppVersion' "$APP_DIR/../LlamaDSH_Launcher_CS/installer.iss" 2>/dev/null | tr -d '\r\"' | sed 's/.*=//' | tr -dc '0-9.')"
-VER="${VER:-1.1.0}"
+# 版本号必须来自 installer.iss: 旧的静默回退 1.1.0 会产出"v1.1.0 名"的产物
+# (dist/ 已有同名产物就把它覆盖——审查测试中脚手架断了 grep 即触发回退,
+# 把 11 月的旧包截成了 0 字节)。宁拒绝打包并把原因说清。
+if [ -z "$VER" ]; then
+  echo "✗ 无法解析版本号: $APP_DIR/../LlamaDSH_Launcher_CS/installer.iss 缺失或无 AppVersion, 拒绝打包(不再静默回退旧版本号)" >&2
+  exit 1
+fi
 OUT="$APP_DIR/dist/LlamaDSH_Launcher_Linux_v${VER}.tar.gz"
 STAGE="$(mktemp -d)/llamadsh-launcher-v${VER}"
 mkdir -p "$STAGE" "$APP_DIR/dist"
