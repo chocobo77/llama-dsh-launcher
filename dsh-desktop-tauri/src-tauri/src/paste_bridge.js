@@ -134,6 +134,42 @@
     });
   }, true);
 
+  // —— 拖拽视觉反馈 + 跳过告知(桥自有轻量 overlay) ——
+  // WebKitGTK 的 OS 拖拽没有应用层反馈(应用只认 Files, uri-list 拖拽它全无视),
+  // 用户既看不出「能不能放」, 目录/超限被跳过时也看不出「为什么没反应」。
+  // pointer-events:none 保证 overlay 永不拦截真实拖放。
+  let overlayEl = null;
+  let noticeTimer = 0;
+  const ensureOverlay = () => {
+    if (overlayEl !== null && overlayEl.isConnected) return overlayEl;
+    overlayEl = document.createElement('div');
+    overlayEl.setAttribute('data-dsh-drop-overlay', '');
+    overlayEl.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none;display:none;';
+    const border = document.createElement('div');
+    border.style.cssText = 'position:absolute;inset:10px;border:3px dashed rgba(70,130,240,0.9);border-radius:14px;background:rgba(70,130,240,0.07);';
+    const pill = document.createElement('div');
+    pill.style.cssText = 'position:absolute;left:50%;top:16%;transform:translateX(-50%);max-width:80%;padding:10px 18px;border-radius:10px;background:rgba(24,28,38,0.94);color:#eef1f6;font:14px/1.5 system-ui,sans-serif;box-shadow:0 6px 22px rgba(0,0,0,0.4);white-space:pre-line;text-align:center;';
+    overlayEl.appendChild(border);
+    overlayEl.appendChild(pill);
+    (document.documentElement || document.body).appendChild(overlayEl);
+    return overlayEl;
+  };
+  const showDropHint = (text) => {
+    const o = ensureOverlay();
+    o.style.display = 'block';
+    o.firstElementChild.style.display = '';
+    o.lastElementChild.textContent = text;
+  };
+  const showNotice = (text) => {
+    const o = ensureOverlay();
+    o.style.display = 'block';
+    o.firstElementChild.style.display = 'none'; // 告知不带边框, 只要 pill
+    o.lastElementChild.textContent = text;
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => { o.style.display = 'none'; }, 2600);
+  };
+  const hideDropHint = () => { if (overlayEl !== null) overlayEl.style.display = 'none'; };
+
   // —— 文件拖拽中继: trusted + uri-list 且无 Files 的 OS 拖拽 ——
   let lastGateBlogAt = 0;
   const gateBlog = (m) => {
@@ -156,9 +192,14 @@
   // 会被浏览器直接判"不可放置"(光标有着落点消失——用户真机实证), 必须顺着
   // dataTransfer.effectAllowed(来源允许的动作集)选兼容值。
   let lastDragBlogAt = 0;
+  document.addEventListener('dragenter', (ev) => {
+    if (!isOsUriDrag(ev)) return;
+    showDropHint('松开,把文件添加到会话');
+  }, true);
   document.addEventListener('dragover', (ev) => {
     if (!isOsUriDrag(ev)) return;
     ev.preventDefault();
+    showDropHint('松开,把文件添加到会话');
     try {
       const dt = ev.dataTransfer;
       const ea = dt.effectAllowed || 'uninitialized';
@@ -176,10 +217,15 @@
       blog('dragover: effectAllowed probe failed ' + String(e).slice(0, 60));
     }
   }, true);
+  document.addEventListener('dragleave', (ev) => {
+    if (!isOsUriDrag(ev)) return;
+    if (!ev.relatedTarget) hideDropHint(); // 离开窗口才收; 窗口内换元素不误收
+  }, true);
   document.addEventListener('drop', (ev) => {
     if (!isOsUriDrag(ev)) return;
     ev.preventDefault();      // 拦掉导航默认动作
     ev.stopPropagation();     // 应用过滤本就会无视, 双保险
+    hideDropHint();
     let text = '';
     try { text = ev.dataTransfer.getData('text/uri-list') || ''; } catch (e) { /* 空转 */ }
     const uris = parseFileUris(text);
@@ -215,11 +261,18 @@
           document.dispatchEvent(sev);
           blog('native: relayed ' + files.length + ' files');
         });
+        // 跳过原因(目录/超限/读失败/非 file://)→ 用户可见 toast, 不再只落日志
+        api.listen('dsh-drop-notice', (e) => {
+          const list = e && e.payload;
+          if (!list || !list.length) return;
+          showNotice(Array.isArray(list) ? list.slice(0, 3).join('\n') : String(list));
+        });
         blog('native: dsh-file-drop listener attached');
         return;
       }
     } catch (e) { blog('native: attach failed ' + String(e).slice(0, 60)); }
     if (attempt < 50) setTimeout(() => attachNative(attempt + 1), 200);
+    else blog('native: __TAURI__.event never available (非壳环境?)');
   };
   attachNative(0);
 

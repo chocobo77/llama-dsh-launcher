@@ -210,6 +210,14 @@ fn log_app(app: &AppHandle, line: String) {
     server::push_log(state.inner(), line);
 }
 
+/// 拖拽/粘贴中继的留痕: 内部环形缓冲 + stderr。启动器把壳的 stderr 重定向到
+/// dsh_shell.log, 现场排查因此可见。中继行不含令牌/URL, 可直落 stderr;
+/// log_app 的环形行可能带敏感值(如 attach URL), 不得照抄这条路落盘。
+fn relay_log(app: &AppHandle, line: String) {
+    log_app(app, line.clone());
+    eprintln!("{line}");
+}
+
 /// Poll until the host publishes its token URL. Ok(url) on success;
 /// Err when the child failed or exited before publishing it.
 fn wait_for_url(app: &AppHandle, timeout: Duration) -> Result<String, ServerStatus> {
@@ -448,6 +456,11 @@ fn open_external(app: AppHandle, url: String) -> Result<(), String> {
 #[cfg(target_os = "linux")]
 const DROP_FILE_CAP: u64 = 64 * 1024 * 1024;
 
+/// 单次拖拽的累计字节上限(base64 事件载荷的防御闸: 上百个 64MiB 文件会把
+/// IPC 内存打爆; 常规拖拽 handful 个文件远达不到)。
+#[cfg(target_os = "linux")]
+const DROP_TOTAL_CAP: u64 = 200 * 1024 * 1024;
+
 /// `read_file_paths` 的单文件载荷(name/mime/base64 字节)。
 #[derive(serde::Serialize)]
 struct FilePathPayload {
@@ -488,20 +501,22 @@ fn handle_native_drop(app: &AppHandle, label: &str, event: &tauri::DragDropEvent
     if let tauri::DragDropEvent::Drop { paths, .. } = event {
         let strs: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         *NATIVE_DROP.lock().unwrap_or_else(|e| e.into_inner()) = Some((drag_fingerprint(&strs), Instant::now()));
-        log_app(app, format!("拖拽中继: 原生 Drop {} 个路径", strs.len()));
+        relay_log(app, format!("拖拽中继: 原生 Drop {} 个路径", strs.len()));
         #[cfg(target_os = "linux")]
         {
             use tauri::Emitter;
-            match read_file_paths_inner(&strs, &|line| log_app(app, line)) {
-                Ok(payloads) => {
-                    if let Some(w) = app.get_webview_window(MAIN_LABEL) {
-                        match w.emit("dsh-file-drop", &payloads) {
-                            Ok(()) => log_app(app, format!("拖拽中继: {} 个文件 → dsh-file-drop", payloads.len())),
-                            Err(e) => log_app(app, format!("拖拽中继: emit 失败: {e}")),
-                        }
+            let (payloads, notices) = read_file_paths_inner(&strs, &|line| relay_log(app, line));
+            if let Some(w) = app.get_webview_window(MAIN_LABEL) {
+                if !payloads.is_empty() {
+                    match w.emit("dsh-file-drop", &payloads) {
+                        Ok(()) => relay_log(app, format!("拖拽中继: {} 个文件 → dsh-file-drop", payloads.len())),
+                        Err(e) => relay_log(app, format!("拖拽中继: emit 失败: {e}")),
                     }
                 }
-                Err(e) => log_app(app, format!("拖拽中继: 读取失败: {e}")),
+                // 目录/超限/读失败等跳过原因要让用户看见(toast), 不能只落日志
+                if !notices.is_empty() {
+                    let _ = w.emit("dsh-drop-notice", &notices);
+                }
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -537,43 +552,58 @@ fn mime_for(path: &str) -> &'static str {
 /// `read_file_paths` 的命令体(留痕回调注入, 便于无 tauri 运行时的单元测试直跑真逻辑):
 /// URI(file://)列表 → 可读文件的 (name, mime, base64)。目录/超限/读失败跳过并留痕。
 #[cfg(target_os = "linux")]
-fn read_file_paths_inner(paths: &[String], log: &dyn Fn(String)) -> Result<Vec<FilePathPayload>, String> {
+fn read_file_paths_inner(paths: &[String], log: &dyn Fn(String)) -> (Vec<FilePathPayload>, Vec<String>) {
     use base64::Engine as _;
     let mut out: Vec<FilePathPayload> = Vec::new();
+    // notices = 给用户看的一句话原因(桥 toast); log = 给排查看的完整诊断行
+    let mut notices: Vec<String> = Vec::new();
+    let mut total: u64 = 0;
     for p in paths {
         // URI → 路径: file:// 前缀 + 百分号解码(与 wry drag_drop 的 path_buf_from_uri 同语义)
         let decoded = decode_uri_path(p);
+        let base_name = std::path::Path::new(&decoded)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| decoded.clone());
         let meta = match std::fs::metadata(&decoded) {
             Ok(m) => m,
             Err(e) => {
                 log(format!("拖拽中继: 跳过 {decoded}: {e}"));
+                notices.push(format!("无法读取: {base_name}"));
                 continue;
             }
         };
         if meta.is_dir() {
             log(format!("拖拽中继: 跳过目录 {decoded}"));
+            notices.push(format!("不支持目录: {base_name}"));
             continue;
         }
         if meta.len() > DROP_FILE_CAP {
             log(format!("拖拽中继: 跳过超限文件 {decoded} ({} MiB > {} MiB)", meta.len() / (1024 * 1024), DROP_FILE_CAP / (1024 * 1024)));
+            notices.push(format!("文件过大(>{} MiB): {base_name}", DROP_FILE_CAP / (1024 * 1024)));
+            continue;
+        }
+        if total + meta.len() > DROP_TOTAL_CAP {
+            log(format!("拖拽中继: 累计超限跳过 {decoded}"));
+            notices.push(format!("累计超过 {} MiB 上限, 其余文件未处理", DROP_TOTAL_CAP / (1024 * 1024)));
             continue;
         }
         match std::fs::read(&decoded) {
             Ok(bytes) => {
-                let name = std::path::Path::new(&decoded)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| decoded.clone());
+                total += bytes.len() as u64;
                 out.push(FilePathPayload {
-                    name,
+                    name: base_name,
                     mime: mime_for(&decoded).to_string(),
                     b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
                 });
             }
-            Err(e) => log(format!("拖拽中继: 读取失败 {decoded}: {e}")),
+            Err(e) => {
+                log(format!("拖拽中继: 读取失败 {decoded}: {e}"));
+                notices.push(format!("无法读取: {base_name}"));
+            }
         }
     }
-    Ok(out)
+    (out, notices)
 }
 
 /// 文件拖拽/文件粘贴中继的字节通道: URI(file://)列表 → 可读文件的
@@ -582,16 +612,38 @@ fn read_file_paths_inner(paths: &[String], log: &dyn Fn(String)) -> Result<Vec<F
 fn read_file_paths(app: AppHandle, paths: Vec<String>) -> Result<Vec<FilePathPayload>, String> {
     #[cfg(target_os = "linux")]
     {
-        // 与原生 DragDropEvent 中继去重: 同批路径 2 秒内已由原生通道投递过 →
-        // DOM 兜底通道返回空, 页面不会合成第二份 drop。
-        let fp = drag_fingerprint(&paths);
-        if let Some((last, at)) = NATIVE_DROP.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            if *last == fp && at.elapsed() < Duration::from_secs(2) {
-                log_app(&app, "拖拽中继: DOM 通道与原生投递重复, 去重返回空".to_string());
-                return Ok(Vec::new());
+        use tauri::Emitter;
+        // 信任面收紧: 页面侧只接受 file:// URI(DOM 兜底通道本来就只产 file://);
+        // 裸绝对路径一律拒绝并告知 —— 命令面不给「任意路径读取」留门。
+        let mut ok_paths: Vec<String> = Vec::new();
+        let mut notices: Vec<String> = Vec::new();
+        for p in &paths {
+            if p.starts_with("file://") {
+                ok_paths.push(p.clone());
+            } else {
+                relay_log(&app, format!("拖拽中继: 拒绝非 file:// 路径 {p}"));
+                notices.push("已拒绝: 非 file:// 路径".to_string());
             }
         }
-        read_file_paths_inner(&paths, &|line: String| log_app(&app, line))
+        // 与原生 DragDropEvent 中继去重: 同批路径 2 秒内已由原生通道投递过 →
+        // DOM 兜底通道返回空, 页面不会合成第二份 drop。
+        if !ok_paths.is_empty() {
+            let fp = drag_fingerprint(&ok_paths);
+            if let Some((last, at)) = NATIVE_DROP.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                if *last == fp && at.elapsed() < Duration::from_secs(2) {
+                    relay_log(&app, "拖拽中继: DOM 通道与原生投递重复, 去重返回空".to_string());
+                    return Ok(Vec::new());
+                }
+            }
+        }
+        let (payloads, mut more) = read_file_paths_inner(&ok_paths, &|line| relay_log(&app, line));
+        notices.append(&mut more);
+        if !notices.is_empty() {
+            if let Some(w) = app.get_webview_window(MAIN_LABEL) {
+                let _ = w.emit("dsh-drop-notice", &notices);
+            }
+        }
+        Ok(payloads)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1677,17 +1729,19 @@ mod tests {
         let uri = format!("file://{encoded}");
         // RefCell: 留痕回调按 &dyn Fn 传入(命令体同款), 测试侧用内部可变性收集
         let skipped = std::cell::RefCell::new(Vec::<String>::new());
-        let out = read_file_paths_inner(
+        let (out, notices) = read_file_paths_inner(
             &[uri.clone(), format!("file://{}", dir.display()), "file:///nonexistent/x.png".to_string()],
             &|line: String| skipped.borrow_mut().push(line),
-        )
-        .expect("inner ok");
+        );
         assert_eq!(out.len(), 1, "只读回真文件, 目录/缺失被跳过");
         assert_eq!(out[0].name, "样本 报告.png");
         assert_eq!(out[0].mime, "image/png");
         let back = base64::engine::general_purpose::STANDARD.decode(&out[0].b64).expect("decode");
         assert_eq!(back, payload);
         assert_eq!(skipped.borrow().len(), 2, "目录与缺失各留痕一条");
+        assert_eq!(notices.len(), 2, "目录与缺失各给一条用户可见原因");
+        assert!(notices.iter().any(|n| n.starts_with("不支持目录")), "notices: {notices:?}");
+        assert!(notices.iter().any(|n| n.starts_with("无法读取")), "notices: {notices:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
