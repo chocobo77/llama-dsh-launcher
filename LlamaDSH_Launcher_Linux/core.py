@@ -1229,8 +1229,11 @@ class DshRunner:
         # 最坏回到旧行为——pnpm 踩标记响亮报错, 好过让闸变成 rebuild 里的新崩溃点。
         try:
             guard = updates.dsh_rebuild_guard(dsh_dir)
-        except Exception:
+        except Exception as ex:
             guard = ""
+            # 留痕(OCR Low-1): 闸是因事故而生的安全闸, 若因环境异常持续失效必须有
+            # 排查记录——静默放行等于闸悄悄没了(本项目收尾文化: 不静默说谎)。
+            self.hub.log("[重建] 前置闸检查异常, 按放行处理: %s: %s" % (type(ex).__name__, ex))
         if guard:
             return False, guard
         head = self.git_head(dsh_dir)

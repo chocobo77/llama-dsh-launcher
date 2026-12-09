@@ -4409,6 +4409,11 @@ check("重建成功路径: 脚本必须真写入并以 bash 启动(修前 NameEr
       # (替身返回 None → 闸走 fail-open)——断言改为"bash 在 spawn 之列", 意图不变
       and _spawned26b and any(sp and sp[0] == ["bash", _scr26b] for sp in _spawned26b),
       str((_ok26b, _msg26b, _dr26b.status, _spawned26b)))
+# 26.3c fail-open 必须留痕(OCR Low-1): 上面的替身 Popen 返回 None → 闸的 git status
+#       抛 TypeError → except 分支放行——这条真实路径顺带钉住"放行有排查记录"。
+_ring26c = [t for (_s26c, _lv26c, t) in _dr26b.hub.ring if "前置闸检查异常" in t]
+check("26.3c 前置闸 fail-open 必须留痕(安全闸因环境异常失效要有排查记录, 不静默放行)",
+      len(_ring26c) >= 1 and "TypeError" in _ring26c[0], str(_ring26c[-1:])[:160])
 _old_core26 = _load_old26("core.py", "old_core_r17")
 _old_core_src26 = io.open(os.path.join(_old_dir26, "core.py"), encoding="utf-8").read()
 check("对照(修前副本): 脚本模板是裸 pnpm 且没有可测的 _rebuild_script",

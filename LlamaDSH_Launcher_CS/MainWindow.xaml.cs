@@ -5739,7 +5739,7 @@ public partial class MainWindow : Window, IComponentConnector, IParamState
 			// 重建前置闸(2026-12-09 事件汇报): 工作区有未解决合并冲突(UU/AA/DD 等)时
 			// pnpm/tsc 必然踩冲突标记(package.json JSON 解析失败 → 重建 EXITCODE=1)。
 			// 更新链的 pop 冲突已在 PullDsh 层拦截, 这里覆盖其余可能带冲突进重建的路径
-			// (手动「🔨 重建 DSH」、Agent API、外部 git 操作留下的现场)。六个调用点都汇到这里。
+			// (手动「🔨 重建 DSH」、Agent API、外部 git 操作留下的现场)。五个调用点都汇到这里。
 			if (UpdateService.HasUnmergedFiles(dshDir, out string unmergedList))
 			{
 				ShowNotice("无法重建：DSH 工作区存在未解决的合并冲突：\n" + unmergedList
