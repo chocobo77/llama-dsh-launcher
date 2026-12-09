@@ -1920,7 +1920,18 @@ public static class UpdateService
 						StashPopSafe(dir, stashSha, log);
 						return (false, "pull 成功但无法读取新 HEAD");
 					}
-					StashPopSafe(dir, stashSha, log);
+					// pop 冲突必须在 PullDsh 层拦下(2026-12-09 事件汇报): 旧版 StashPopSafe 只记日志,
+					// 这里照样返回成功 → 调用方接着全量重建 → pnpm 在带冲突标记的 package.json 上
+					// JSON 解析失败(EXITCODE=1)。冲突文件已被还原为上游版本, 改动完整在 stash 里。
+					List<string> conflicts = StashPopSafe(dir, stashSha, log);
+					if (conflicts.Count > 0)
+					{
+						return (false, "源码已更新到 " + head.Substring(0, 7)
+							+ "，但本地改动与上游改动冲突，无法自动恢复（冲突文件: "
+							+ string.Join(", ", conflicts) + "）。改动完整保留在 stash "
+							+ stashSha.Substring(0, 12) + "，冲突文件已还原为上游版本（工作区可构建）。"
+							+ "请处理冲突后再重建（详情见日志）。");
+					}
 					return (true, head);
 				}
 			}
@@ -1946,7 +1957,15 @@ public static class UpdateService
 						{
 							if (stashed)
 							{
-								StashPopSafe(dir, stashSha, log);
+								List<string> conflicts = StashPopSafe(dir, stashSha, log);
+								if (conflicts.Count > 0)
+								{
+									return (false, "源码已经镜像更新到 " + head.Substring(0, 7)
+										+ "，但本地改动与上游改动冲突，无法自动恢复（冲突文件: "
+										+ string.Join(", ", conflicts) + "）。改动完整保留在 stash "
+										+ stashSha.Substring(0, 12) + "，冲突文件已还原为上游版本（工作区可构建）。"
+										+ "请处理冲突后再重建（详情见日志）。");
+								}
 							}
 							return (true, head);
 						}
@@ -2021,31 +2040,91 @@ public static class UpdateService
 		return (true, "", created);
 	}
 
+	/// <summary>解析 `git status --porcelain -z` 输出里的未合并(冲突)文件列表。
+	/// -z 是 NUL 分帧、路径不做转义(真 git 实测 "UU <path>\0"); 未合并码 = XY 里含 U
+	/// 或 AA/DD。用索引状态判定而不解析 git 文案——文案随 locale/版本漂移。</summary>
+	private static List<string> CollectUnmerged(string porcelainZ)
+	{
+		List<string> files = new List<string>();
+		foreach (string seg in (porcelainZ ?? "").Split('\0'))
+		{
+			if (seg.Length < 4)
+			{
+				continue;
+			}
+			string code = seg.Substring(0, 2);
+			if (code[0] == 'U' || code[1] == 'U' || code == "AA" || code == "DD")
+			{
+				files.Add(seg.Substring(3));
+			}
+		}
+		return files;
+	}
+
+	/// <summary>工作区是否有未解决的合并冲突文件(重建前置闸用, 2026-12-09 事件汇报:
+	/// 带冲突标记的 package.json 让 pnpm 全线失败)。git 跑不动/仓库读不出时不拦截
+	/// (fail-open, 与 HasLocalChanges 同口径——仓库都坏了重建自会响亮地失败)。</summary>
+	public static bool HasUnmergedFiles(string dir, out string fileList)
+	{
+		fileList = "";
+		List<string> files = CollectUnmerged(RunGit(dir, "status --porcelain -z", 15).Output);
+		if (files.Count == 0)
+		{
+			return false;
+		}
+		fileList = string.Join("\n", files);
+		return true;
+	}
+
 	/// <summary>
 	/// 只恢复本次创建的那一条：栈顶不是它（空弹、或中途 stash 栈被别的会话动过）就直接返回，
 	/// 否则弹出的就是用户与本次无关的 stash@{0} 并在成功后把它删掉。
-	/// pop 冲突时 git 本身保留条目，这里只提示手动处理。
+	/// 返回 pop 冲突残留的未合并文件列表（空 = 无冲突可拦）。
+	/// pop 冲突处置（2026-12-09 事件汇报）：git 已把冲突标记写进工作区并保留 stash 条目；
+	/// 旧版只记日志就完事，调用方当普通成功继续 → 重建在带 <<<<<<< 标记的 package.json 上
+	/// JSON 解析失败、pnpm 全线报错。现在收集未合并文件 → checkout HEAD -- 还原为更新后
+	/// 上游版本（工作区恢复可构建），改动完整保留在 stash 条目里绝不丢弃；调用方必须
+	/// 据返回值拦截重建/启动。
 	/// </summary>
-	private static void StashPopSafe(string dir, string sha, Action<string>? log)
+	private static List<string> StashPopSafe(string dir, string sha, Action<string>? log)
 	{
 		if (sha.Length < 40)
 		{
-			return;
+			return new List<string>();
 		}
 		if (!string.Equals(StashHead(dir), sha, StringComparison.Ordinal))
 		{
 			log?.Invoke("[更新] ⚠ stash 栈顶不是本次自动 stash 的条目，已跳过 pop（用户 stash 未改动，本次改动仍在 " + sha[..12] + "）");
-			return;
+			return new List<string>();
 		}
 		(int ExitCode, string Output) pop = RunGit(dir, "stash pop", 60);
 		if (pop.ExitCode == 0)
 		{
 			log?.Invoke("[更新] 本地未提交改动已恢复（stash pop）");
+			return new List<string>();
 		}
-		else
+		// pop 非零: 典型是冲突(git 保留条目并已把冲突标记写进工作区)。按未合并索引判定,
+		// 不解析 git 文案(翻译/locale 不可靠); status --porcelain -z 的 XY 码与 NUL 分帧
+		// 是机器协议(真 git 实测: "UU <path>\0")。
+		List<string> conflicts = CollectUnmerged(RunGit(dir, "status --porcelain -z", 15).Output);
+		if (conflicts.Count == 0)
 		{
-			log?.Invoke("[更新] ⚠ 更新完成，但本地改动恢复时有冲突——改动仍保留在 stash 中。请在 DSH 目录手动执行 git stash pop 处理：\n" + Tail(pop.Output, 500));
+			// 非冲突的其它失败(如 untracked 恢复失败): 维持旧提示, 不做还原动作
+			log?.Invoke("[更新] ⚠ 更新完成，但本地改动恢复失败——改动仍保留在 stash 中。请在 DSH 目录手动处理：\n" + Tail(pop.Output, 500));
+			return new List<string>();
 		}
+		string quoted = "";
+		foreach (string f in conflicts)
+		{
+			quoted += (quoted.Length > 0 ? " " : "") + "\"" + f + "\"";
+		}
+		(int rc2, string out2) = RunGit(dir, "checkout HEAD -- " + quoted, 60);
+		log?.Invoke("[更新] ⚠ 本地改动与上游改动冲突，无法自动恢复（冲突文件: " + string.Join(", ", conflicts) + "）\n"
+			+ "   改动完整保留在 stash 条目 " + sha[..12] + "（git stash list 可见）；冲突文件已"
+			+ (rc2 == 0 ? "还原为更新后的上游版本，工作区可构建。" : "还原失败（git checkout HEAD -- 报错），请手动处理：" + Tail(out2, 200))
+			+ "\n   恢复办法: git stash show -p " + sha[..12] + " 查看改动后手动重新应用需要的部分。"
+			+ "\n   本次更新不会进入重建——请先处理冲突。");
+		return conflicts;
 	}
 
 	/// <summary>从 origin URL 推导 GitHub 镜像地址；支持环境变量 LLAMADSH_GIT_MIRROR 自定义（{url} 占位）。</summary>
