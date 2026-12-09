@@ -301,7 +301,7 @@ fn create_main_window(app: &AppHandle, url: &str, size: (f64, f64)) -> tauri::Re
     // system browser instead of loading in this window.
     let guard_origin = parsed.clone();
     let guard_app = app.clone();
-    let window = WebviewWindowBuilder::new(app, MAIN_LABEL, WebviewUrl::External(parsed))
+    let builder = WebviewWindowBuilder::new(app, MAIN_LABEL, WebviewUrl::External(parsed))
         .title("DSH")
         .inner_size(width, height)
         .min_inner_size(720.0, 480.0)
@@ -309,9 +309,6 @@ fn create_main_window(app: &AppHandle, url: &str, size: (f64, f64)) -> tauri::Re
         // The window-state plugin restores the saved geometry after `build`,
         // so `center` is only the first-run fallback — do not reposition here.
         .center()
-        // The Web GUI attaches files through DOM drop events; Tauri's own
-        // drop handler intercepts OS file drops and swallows them.
-        .disable_drag_drop_handler()
         .on_navigation(move |url| {
             if url.scheme() == "about" || url.scheme() == "blob" || same_origin(url, &guard_origin) {
                 return true;
@@ -332,8 +329,16 @@ fn create_main_window(app: &AppHandle, url: &str, size: (f64, f64)) -> tauri::Re
         // WebKitGTK 图像粘贴桥(见 paste_bridge.js 头部说明): 引擎不给 paste
         // 事件塞 file item、转而原生插入 blob img —— 壳侧把这条签名桥回
         // 应用自己的附件链路; WebView2/Chromium 上全程惰性。
-        .initialization_script(PASTE_BRIDGE_JS)
-        .build()?;
+        .initialization_script(PASTE_BRIDGE_JS);
+    // Windows: 保持 vendored 原版行为 —— WebView2 的 DOM drop 自带真 Files、
+    // 应用直接消费, Tauri 原生处理器反而会拦截吞掉(原 disable 注释的本意)。
+    // Linux: 正相反 —— WebKitGTK 的 DOM drop 只有 uri-list(无 Files, 应用消费
+    // 不了), 所以保留原生 DragDropEvent: Drop 携带真实路径, handle_native_drop
+    // 读字节经 dsh-file-drop 事件中继给页面重建 File。
+    #[cfg(not(unix))]
+    let window = builder.disable_drag_drop_handler().build()?;
+    #[cfg(unix)]
+    let window = builder.build()?;
     if let Some(splash) = app.get_webview_window(SPLASH_LABEL) {
         let _ = splash.destroy();
     }
@@ -451,6 +456,61 @@ struct FilePathPayload {
     b64: String,
 }
 
+/// file:// URI(百分号编码)→ 本地路径; 非 URI 原样返回。
+/// 与 wry drag_drop 的 path_buf_from_uri 同语义。
+fn decode_uri_path(p: &str) -> String {
+    if let Some(rest) = p.strip_prefix("file://") {
+        percent_encoding::percent_decode_str(rest).decode_utf8_lossy().into_owned()
+    } else {
+        p.to_string()
+    }
+}
+
+/// 拖拽中继去重指纹: 解码后的路径排序拼接。原生 DragDropEvent 路径(真路径)
+/// 与 DOM uri-list 兜底路径(file:// URI)靠它认出「同一次拖拽」。
+fn drag_fingerprint(paths: &[String]) -> String {
+    let mut decoded: Vec<String> = paths.iter().map(|p| decode_uri_path(p)).collect();
+    decoded.sort();
+    decoded.join("\n")
+}
+
+/// 最近一次原生 Drop 的指纹+时刻(DOM 兜底通道 2 秒内同指纹去重)。
+static NATIVE_DROP: std::sync::Mutex<Option<(String, Instant)>> = std::sync::Mutex::new(None);
+
+/// 原生拖拽中继(Tauri 官方 DragDropEvent 路径, Linux): wry webkitgtk 接 GTK DnD
+/// 信号 → Drop 携带真实路径 → 壳进程读文件字节 → emit dsh-file-drop 事件 →
+/// 页面重建 File 重放合成 drop(应用只认 Files/file item)。DOM 侧 uri-list
+/// 兜底通道(桥 drop)保留, 两路按指纹去重不双附件。
+fn handle_native_drop(app: &AppHandle, label: &str, event: &tauri::DragDropEvent) {
+    if label != MAIN_LABEL {
+        return;
+    }
+    if let tauri::DragDropEvent::Drop { paths, .. } = event {
+        let strs: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        *NATIVE_DROP.lock().unwrap_or_else(|e| e.into_inner()) = Some((drag_fingerprint(&strs), Instant::now()));
+        log_app(app, format!("拖拽中继: 原生 Drop {} 个路径", strs.len()));
+        #[cfg(target_os = "linux")]
+        {
+            use tauri::Emitter;
+            match read_file_paths_inner(&strs, &|line| log_app(app, line)) {
+                Ok(payloads) => {
+                    if let Some(w) = app.get_webview_window(MAIN_LABEL) {
+                        match w.emit("dsh-file-drop", &payloads) {
+                            Ok(()) => log_app(app, format!("拖拽中继: {} 个文件 → dsh-file-drop", payloads.len())),
+                            Err(e) => log_app(app, format!("拖拽中继: emit 失败: {e}")),
+                        }
+                    }
+                }
+                Err(e) => log_app(app, format!("拖拽中继: 读取失败: {e}")),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = &strs;
+        }
+    }
+}
+
 /// 按扩展名粗分类 MIME(桥接附件链路靠 type 区分图像缩略图等; 认不出给 octet-stream)。
 #[cfg(target_os = "linux")]
 fn mime_for(path: &str) -> &'static str {
@@ -479,15 +539,10 @@ fn mime_for(path: &str) -> &'static str {
 #[cfg(target_os = "linux")]
 fn read_file_paths_inner(paths: &[String], log: &dyn Fn(String)) -> Result<Vec<FilePathPayload>, String> {
     use base64::Engine as _;
-    use percent_encoding::percent_decode_str;
     let mut out: Vec<FilePathPayload> = Vec::new();
     for p in paths {
         // URI → 路径: file:// 前缀 + 百分号解码(与 wry drag_drop 的 path_buf_from_uri 同语义)
-        let decoded = if let Some(rest) = p.strip_prefix("file://") {
-            percent_decode_str(rest).decode_utf8_lossy().into_owned()
-        } else {
-            p.clone()
-        };
+        let decoded = decode_uri_path(p);
         let meta = match std::fs::metadata(&decoded) {
             Ok(m) => m,
             Err(e) => {
@@ -527,6 +582,15 @@ fn read_file_paths_inner(paths: &[String], log: &dyn Fn(String)) -> Result<Vec<F
 fn read_file_paths(app: AppHandle, paths: Vec<String>) -> Result<Vec<FilePathPayload>, String> {
     #[cfg(target_os = "linux")]
     {
+        // 与原生 DragDropEvent 中继去重: 同批路径 2 秒内已由原生通道投递过 →
+        // DOM 兜底通道返回空, 页面不会合成第二份 drop。
+        let fp = drag_fingerprint(&paths);
+        if let Some((last, at)) = NATIVE_DROP.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if *last == fp && at.elapsed() < Duration::from_secs(2) {
+                log_app(&app, "拖拽中继: DOM 通道与原生投递重复, 去重返回空".to_string());
+                return Ok(Vec::new());
+            }
+        }
         read_file_paths_inner(&paths, &|line: String| log_app(&app, line))
     }
     #[cfg(not(target_os = "linux"))]
@@ -831,6 +895,15 @@ pub fn run() {
                     let _ = w.hide();
                 }
             }
+        }
+        RunEvent::WindowEvent {
+            label,
+            event: WindowEvent::DragDrop(dd),
+            ..
+        } => {
+            // 原生拖拽中继(Tauri 官方 DragDropEvent 路径): WebKitGTK 的 DOM drop
+            // 只带 uri-list(无 Files), 文件拖拽走这里 —— Drop 携带真实路径。
+            handle_native_drop(app_handle, &label, &dd);
         }
         RunEvent::Exit => {
             let state = app_handle.state::<ServerState>();

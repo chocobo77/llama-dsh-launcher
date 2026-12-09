@@ -11,5 +11,5 @@
       "https://localhost:*"
     ]
   },
-  "permissions": ["allow-open-external", "allow-read-clipboard-image-png", "allow-read-file-paths"]
+  "permissions": ["allow-open-external", "allow-read-clipboard-image-png", "allow-read-file-paths", "core:event:allow-listen"]
 }

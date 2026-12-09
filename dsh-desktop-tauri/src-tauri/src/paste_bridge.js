@@ -135,21 +135,46 @@
   }, true);
 
   // —— 文件拖拽中继: trusted + uri-list 且无 Files 的 OS 拖拽 ——
+  let lastGateBlogAt = 0;
+  const gateBlog = (m) => {
+    if (Date.now() - lastGateBlogAt > 1000) { lastGateBlogAt = Date.now(); blog('gate: ' + m); }
+  };
   const isOsUriDrag = (ev) => {
-    if (!ev.isTrusted) return false;
+    if (!ev.isTrusted) { gateBlog('drag not trusted'); return false; }
     const dt = ev.dataTransfer;
-    if (!dt) return false;
+    if (!dt) { gateBlog('no dataTransfer'); return false; }
     try {
       const types = [...dt.types];
-      return types.includes('text/uri-list') && !types.includes('Files');
-    } catch (e) { return false; }
+      if (!types.includes('text/uri-list')) { gateBlog('no uri-list: ' + types.join(',')); return false; }
+      if (types.includes('Files')) { gateBlog('has Files (app handles natively)'); return false; }
+      return true;
+    } catch (e) { gateBlog('types probe threw ' + String(e).slice(0, 40)); return false; }
   };
   // dragover 必须 preventDefault: 否则 WebKit 默认动作 = 拖放即整页导航到被拖
   // 文件(用户真机实证: 拖 markdown → 整窗变乱码文档), 且 drop 事件根本不会来。
+  // dropEffect 不能硬写 'copy': 拖来源只允许 move/link 时不兼容的 dropEffect
+  // 会被浏览器直接判"不可放置"(光标有着落点消失——用户真机实证), 必须顺着
+  // dataTransfer.effectAllowed(来源允许的动作集)选兼容值。
+  let lastDragBlogAt = 0;
   document.addEventListener('dragover', (ev) => {
     if (!isOsUriDrag(ev)) return;
     ev.preventDefault();
-    try { ev.dataTransfer.dropEffect = 'copy'; } catch (e) { /* 只读 types 失败无碍 */ }
+    try {
+      const dt = ev.dataTransfer;
+      const ea = dt.effectAllowed || 'uninitialized';
+      let de = 'copy';
+      if (ea === 'move') de = 'move';
+      else if (ea === 'link') de = 'link';
+      else if (ea === 'none') de = 'none';
+      // copy / copyMove / copyLink / all / uninitialized → copy
+      dt.dropEffect = de;
+      if (Date.now() - lastDragBlogAt > 1500) {
+        lastDragBlogAt = Date.now();
+        blog('dragover: prevented, effectAllowed=' + ea + ' → dropEffect=' + de);
+      }
+    } catch (e) {
+      blog('dragover: effectAllowed probe failed ' + String(e).slice(0, 60));
+    }
   }, true);
   document.addEventListener('drop', (ev) => {
     if (!isOsUriDrag(ev)) return;
@@ -172,6 +197,31 @@
       blog('drop: synthetic drop dispatched (' + files.length + ' files)');
     }).catch((e) => blog('drop: relay failed ' + String(e).slice(0, 90)));
   }, true);
+
+  // —— 原生 DragDropEvent 中继(Tauri 官方路径, Linux 壳) ——
+  // 壳进程(handle_native_drop)读文件字节后 emit dsh-file-drop, 这里重建 File
+  // 重放合成 drop —— 与上面的 DOM uri-list 兜底通道由壳侧指纹去重, 不双附件。
+  // __TAURI__.event 由 wry 异步注入, init 时刻可能未就绪: 重试至就绪(≤10s)。
+  const attachNative = (attempt) => {
+    try {
+      const api = window.__TAURI__ && window.__TAURI__.event;
+      if (api && typeof api.listen === 'function') {
+        api.listen('dsh-file-drop', (e) => {
+          const files = filesFromPayload(e && e.payload);
+          if (files.length === 0) { blog('native: empty payload'); return; }
+          const dt = new DataTransfer();
+          for (const f of files) dt.items.add(f);
+          const sev = new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true });
+          document.dispatchEvent(sev);
+          blog('native: relayed ' + files.length + ' files');
+        });
+        blog('native: dsh-file-drop listener attached');
+        return;
+      }
+    } catch (e) { blog('native: attach failed ' + String(e).slice(0, 60)); }
+    if (attempt < 50) setTimeout(() => attachNative(attempt + 1), 200);
+  };
+  attachNative(0);
 
   // —— 图像次通道: 观测者(野 blob img → fetch → 合成 paste) ——
   const extOf = (type) => {
@@ -225,4 +275,5 @@
     }
   });
   mo.observe(document, { childList: true, subtree: true });
+  blog('registered: paste/image + dragover + drop + watcher + native(retry)');
 })();
