@@ -338,14 +338,16 @@ fn create_main_window(app: &AppHandle, url: &str, size: (f64, f64)) -> tauri::Re
         // 事件塞 file item、转而原生插入 blob img —— 壳侧把这条签名桥回
         // 应用自己的附件链路; WebView2/Chromium 上全程惰性。
         .initialization_script(PASTE_BRIDGE_JS);
-    // Windows: 保持 vendored 原版行为 —— WebView2 的 DOM drop 自带真 Files、
-    // 应用直接消费, Tauri 原生处理器反而会拦截吞掉(原 disable 注释的本意)。
+    // 非 Linux(Windows 及任何其它平台): 保持 vendored 原版 disable —— WebView2
+    // 的 DOM drop 自带真 Files、应用直接消费, Tauri 原生处理器反而会拦截吞掉
+    // (原 disable 注释的本意); macOS 的 WKWebView 同理不在本 campaign 范围内,
+    // 一律不动 vendored 行为(OCR 审查: 原生路径只对 Linux 有意义)。
     // Linux: 正相反 —— WebKitGTK 的 DOM drop 只有 uri-list(无 Files, 应用消费
-    // 不了), 所以保留原生 DragDropEvent: Drop 携带真实路径, handle_native_drop
+    // 不了), 所以启用原生 DragDropEvent: Drop 携带真实路径, handle_native_drop
     // 读字节经 dsh-file-drop 事件中继给页面重建 File。
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     let window = builder.disable_drag_drop_handler().build()?;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     let window = builder.build()?;
     if let Some(splash) = app.get_webview_window(SPLASH_LABEL) {
         let _ = splash.destroy();
@@ -487,7 +489,7 @@ fn drag_fingerprint(paths: &[String]) -> String {
     decoded.join("\n")
 }
 
-/// 最近一次原生 Drop 的指纹+时刻(DOM 兜底通道 2 秒内同指纹去重)。
+/// 最近一次原生 Drop 的指纹+时刻(DOM 兜底通道 600ms 内同指纹去重, 窗口取舍见 DOM_DROP 注释)。
 static NATIVE_DROP: std::sync::Mutex<Option<(String, Instant)>> = std::sync::Mutex::new(None);
 
 /// 最近一次 DOM 兜底通道投递的指纹+时刻。原生 Drop 与 DOM drop 由同一 OS 手势
@@ -590,6 +592,14 @@ fn read_file_paths_inner(paths: &[String], log: &dyn Fn(String)) -> (Vec<FilePat
         if meta.is_dir() {
             log(format!("拖拽中继: 跳过目录 {decoded}"));
             notices.push(format!("不支持目录: {base_name}"));
+            continue;
+        }
+        if !meta.is_file() {
+            // 设备/FIFO/socket 等非普通文件一律拒绝: fs::read 对其无界或阻塞
+            // (OCR 审查: file:///dev/zero 会无限读直到 OOM 崩壳; /dev/sda 是
+            // GB 级读; FIFO 无写端时永久阻塞)。常规文件才有上面的字节闸。
+            log(format!("拖拽中继: 跳过非普通文件 {decoded}"));
+            notices.push(format!("不支持的文件类型: {base_name}"));
             continue;
         }
         if meta.len() > DROP_FILE_CAP {
@@ -1694,12 +1704,53 @@ mod tests {
         assert!(!same_origin(&"http://example.com/".parse().unwrap(), &host));
     }
 
+    /// 剪贴板保护闸(OCR 审查): 桌面机上跑测试会覆盖开发者剪贴板。测试前记录
+    /// 既有内容(文本优先, 其次图像), Drop 时尽力恢复(panic 展开也走这里);
+    /// 原本为空则用空文本清掉测试残留(arboard 无 clear API)。
+    #[cfg(target_os = "linux")]
+    struct ClipboardGuard {
+        saved_text: Option<String>,
+        saved_img: Option<arboard::ImageData<'static>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl ClipboardGuard {
+        fn capture() -> Self {
+            let mut saved_text = None;
+            let mut saved_img = None;
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                saved_text = cb.get_text().ok();
+                if saved_text.is_none() {
+                    saved_img = cb.get_image().ok();
+                }
+            }
+            Self { saved_text, saved_img }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                if let Some(img) = self.saved_img.take() {
+                    let _ = cb.set_image(img);
+                } else if let Some(t) = self.saved_text.take() {
+                    let _ = cb.set_text(t.as_str());
+                } else {
+                    let _ = cb.set_text("");
+                }
+            }
+        }
+    }
+
     /// 粘贴桥字节通道回环: 置 2x1 红/蓝图像进剪贴板 → 命令读回 → base64 解码
-    /// → PNG 魔数 + IHDR 尺寸一致。剪贴板依赖会话环境, headless 下静默跳过。
+    /// → PNG 魔数 + IHDR 尺寸一致。剪贴板依赖会话环境, headless 下静默跳过;
+    /// 开发者剪贴板由 ClipboardGuard 先存后恢复。
     #[cfg(target_os = "linux")]
     #[test]
     fn clipboard_image_png_roundtrip() {
         use base64::Engine as _;
+        let _guard = ClipboardGuard::capture();
         let mut cb = match arboard::Clipboard::new() {
             Ok(c) => c,
             Err(e) => {
@@ -1725,7 +1776,9 @@ mod tests {
     }
 
     /// 拖拽中继字节通道回环(直跑命令体真逻辑): 中文文件名 + 百分号编码 URI →
-    /// 解码/读取/mime/base64 往返一致; 目录与不存在路径被跳过不报错。
+    /// 解码/读取/mime/base64 往返一致; 目录、不存在路径、/dev/zero 非普通文件
+    /// 被跳过不报错——/dev/zero 是 OCR 审查 OOM 修复的反向对照(旧代码在此
+    /// 无限读, 测试会挂死/爆内存)。
     #[cfg(target_os = "linux")]
     #[test]
     fn read_file_paths_roundtrip() {
@@ -1748,18 +1801,24 @@ mod tests {
         // RefCell: 留痕回调按 &dyn Fn 传入(命令体同款), 测试侧用内部可变性收集
         let skipped = std::cell::RefCell::new(Vec::<String>::new());
         let (out, notices) = read_file_paths_inner(
-            &[uri.clone(), format!("file://{}", dir.display()), "file:///nonexistent/x.png".to_string()],
+            &[
+                uri.clone(),
+                format!("file://{}", dir.display()),
+                "file:///nonexistent/x.png".to_string(),
+                "file:///dev/zero".to_string(),
+            ],
             &|line: String| skipped.borrow_mut().push(line),
         );
-        assert_eq!(out.len(), 1, "只读回真文件, 目录/缺失被跳过");
+        assert_eq!(out.len(), 1, "只读回真文件, 目录/缺失/非普通文件被跳过");
         assert_eq!(out[0].name, "样本 报告.png");
         assert_eq!(out[0].mime, "image/png");
         let back = base64::engine::general_purpose::STANDARD.decode(&out[0].b64).expect("decode");
         assert_eq!(back, payload);
-        assert_eq!(skipped.borrow().len(), 2, "目录与缺失各留痕一条");
-        assert_eq!(notices.len(), 2, "目录与缺失各给一条用户可见原因");
+        assert_eq!(skipped.borrow().len(), 3, "目录/缺失/非普通文件各留痕一条");
+        assert_eq!(notices.len(), 3, "三类跳过各给一条用户可见原因");
         assert!(notices.iter().any(|n| n.starts_with("不支持目录")), "notices: {notices:?}");
         assert!(notices.iter().any(|n| n.starts_with("无法读取")), "notices: {notices:?}");
+        assert!(notices.iter().any(|n| n.starts_with("不支持的文件类型")), "notices: {notices:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
