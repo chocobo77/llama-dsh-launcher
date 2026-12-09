@@ -23,7 +23,9 @@
   缺 GTK 降级为"服务 + 浏览器",缺 dbus 降级为纯服务
 
 安装与打包:`bash install.sh`(装到 ~/.local/share 并注册应用菜单/托盘图标)、
-`bash build_release.sh`(产出 dist/LlamaDSH_Launcher_Linux_v1.1.0.tar.gz)。
+`bash build_release.sh`(产出 dist/LlamaDSH_Launcher_Linux_v<版本>.tar.gz 与
+llamadsh-launcher_<版本>_all.deb——deb 装 /opt/llamadsh-launcher + 系统菜单/图标/CLI
+包装,需 dpkg-deb,缺则跳过;`sudo apt install ./dist/llamadsh-launcher_*.deb` 安装)。
 
 ---
 (以下为 2026-10-31 同步说明)
