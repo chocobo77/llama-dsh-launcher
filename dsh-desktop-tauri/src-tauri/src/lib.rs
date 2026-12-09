@@ -434,6 +434,108 @@ fn open_external(app: AppHandle, url: String) -> Result<(), String> {
     open_http(&app, &url)
 }
 
+/// 文件拖拽/文件粘贴中继的字节通道(Linux 专属; 信任栅栏与 `open_external` 同级:
+/// 仅 `capabilities/host-page.json` 的 loopback Host 页可达, 只读文件、不写)。
+/// WebKitGTK 的 OS 文件拖拽只投递 `text/uri-list`(无 `Files` 类型、无 File 对象,
+/// 活体取证坐实), 页面既过不了应用的 `Files` 过滤、也读不了 file:// 内容;
+/// 壳进程按 URI 读回字节(PNG 不适用——原始字节直接 base64), 页面重建 File 后
+/// 以合成事件重放。目录与超过 `DROP_FILE_CAP` 的文件跳过并留痕。
+#[cfg(target_os = "linux")]
+const DROP_FILE_CAP: u64 = 64 * 1024 * 1024;
+
+/// `read_file_paths` 的单文件载荷(name/mime/base64 字节)。
+#[derive(serde::Serialize)]
+struct FilePathPayload {
+    name: String,
+    mime: String,
+    b64: String,
+}
+
+/// 按扩展名粗分类 MIME(桥接附件链路靠 type 区分图像缩略图等; 认不出给 octet-stream)。
+#[cfg(target_os = "linux")]
+fn mime_for(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "pdf" => "application/pdf",
+        "txt" | "md" | "markdown" => "text/plain",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "yaml" | "yml" => "text/yaml",
+        "zip" => "application/zip",
+        "rs" | "py" | "js" | "ts" | "tsx" | "c" | "h" | "cpp" | "toml" | "sh" => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+/// `read_file_paths` 的命令体(留痕回调注入, 便于无 tauri 运行时的单元测试直跑真逻辑):
+/// URI(file://)列表 → 可读文件的 (name, mime, base64)。目录/超限/读失败跳过并留痕。
+#[cfg(target_os = "linux")]
+fn read_file_paths_inner(paths: &[String], log: &dyn Fn(String)) -> Result<Vec<FilePathPayload>, String> {
+    use base64::Engine as _;
+    use percent_encoding::percent_decode_str;
+    let mut out: Vec<FilePathPayload> = Vec::new();
+    for p in paths {
+        // URI → 路径: file:// 前缀 + 百分号解码(与 wry drag_drop 的 path_buf_from_uri 同语义)
+        let decoded = if let Some(rest) = p.strip_prefix("file://") {
+            percent_decode_str(rest).decode_utf8_lossy().into_owned()
+        } else {
+            p.clone()
+        };
+        let meta = match std::fs::metadata(&decoded) {
+            Ok(m) => m,
+            Err(e) => {
+                log(format!("拖拽中继: 跳过 {decoded}: {e}"));
+                continue;
+            }
+        };
+        if meta.is_dir() {
+            log(format!("拖拽中继: 跳过目录 {decoded}"));
+            continue;
+        }
+        if meta.len() > DROP_FILE_CAP {
+            log(format!("拖拽中继: 跳过超限文件 {decoded} ({} MiB > {} MiB)", meta.len() / (1024 * 1024), DROP_FILE_CAP / (1024 * 1024)));
+            continue;
+        }
+        match std::fs::read(&decoded) {
+            Ok(bytes) => {
+                let name = std::path::Path::new(&decoded)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| decoded.clone());
+                out.push(FilePathPayload {
+                    name,
+                    mime: mime_for(&decoded).to_string(),
+                    b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                });
+            }
+            Err(e) => log(format!("拖拽中继: 读取失败 {decoded}: {e}")),
+        }
+    }
+    Ok(out)
+}
+
+/// 文件拖拽/文件粘贴中继的字节通道: URI(file://)列表 → 可读文件的
+/// (name, mime, base64)。信任栅栏与 `open_external` 同级。
+#[tauri::command]
+fn read_file_paths(app: AppHandle, paths: Vec<String>) -> Result<Vec<FilePathPayload>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        read_file_paths_inner(&paths, &|line: String| log_app(&app, line))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (app, paths);
+        Err("read_file_paths 仅 Linux(WebKitGTK 拖拽中继)".to_string())
+    }
+}
+
 /// 图像粘贴桥的字节通道(Linux 专属; 信任栅栏与 `open_external` 同级: 仅
 /// `capabilities/host-page.json` 的 loopback Host 页可达, 只读剪贴板图像、不写)。
 /// WebKitGTK 的 paste 事件从不携带剪贴板图像(items 恒空, 活体判别 P3),
@@ -710,7 +812,8 @@ pub fn run() {
             check_update_cmd,
             quit_app,
             open_external,
-            read_clipboard_image_png
+            read_clipboard_image_png,
+            read_file_paths
         ])
         .build(tauri::generate_context!())
         .expect("error while building dsh-desktop-tauri");
@@ -1476,5 +1579,42 @@ mod tests {
         let reader = decoder.read_info().expect("png info");
         let info = reader.info();
         assert_eq!((info.width, info.height), (2, 1));
+    }
+
+    /// 拖拽中继字节通道回环(直跑命令体真逻辑): 中文文件名 + 百分号编码 URI →
+    /// 解码/读取/mime/base64 往返一致; 目录与不存在路径被跳过不报错。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_file_paths_roundtrip() {
+        use base64::Engine as _;
+        let dir = std::env::temp_dir().join("dsh-read-file-paths-test");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let file = dir.join("样本 报告.png");
+        let payload: Vec<u8> = vec![1, 2, 3, 4, 5];
+        std::fs::write(&file, &payload).expect("write");
+        let encoded: String = file
+            .display()
+            .to_string()
+            .bytes()
+            .map(|b| match b {
+                b if b.is_ascii_alphanumeric() || b == b'/' || b == b'.' || b == b'_' || b == b'-' => (b as char).to_string(),
+                b => format!("%{:02X}", b),
+            })
+            .collect();
+        let uri = format!("file://{encoded}");
+        // RefCell: 留痕回调按 &dyn Fn 传入(命令体同款), 测试侧用内部可变性收集
+        let skipped = std::cell::RefCell::new(Vec::<String>::new());
+        let out = read_file_paths_inner(
+            &[uri.clone(), format!("file://{}", dir.display()), "file:///nonexistent/x.png".to_string()],
+            &|line: String| skipped.borrow_mut().push(line),
+        )
+        .expect("inner ok");
+        assert_eq!(out.len(), 1, "只读回真文件, 目录/缺失被跳过");
+        assert_eq!(out[0].name, "样本 报告.png");
+        assert_eq!(out[0].mime, "image/png");
+        let back = base64::engine::general_purpose::STANDARD.decode(&out[0].b64).expect("decode");
+        assert_eq!(back, payload);
+        assert_eq!(skipped.borrow().len(), 2, "目录与缺失各留痕一条");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

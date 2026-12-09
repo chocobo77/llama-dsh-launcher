@@ -1,32 +1,32 @@
-// WebKitGTK 图像粘贴桥 v3 —— 修「粘贴截图无效」(Linux 壳侧注入, 其它引擎上惰性)。
+// WebKitGTK 引擎差桥 v4 —— 修「粘贴截图/文件无效 + 文件拖拽无效」
+// (Linux 壳侧注入, 其它引擎上惰性)。全部根因均经诊断 harness 活体坐实。
 //
-// 引擎级行为差(WebKitGTK 2.52, 诊断 harness 逐项坐实):
-//   ① 剪贴板是图像时, paste 事件的 clipboardData 完全为空(items 无 file/string、
-//      files 0、getData 全空)——DSH 前端只认 file item(PASTE_COMMAND→clipboardFiles),
-//      截图粘贴静默无效;
-//   ② 页面侧拿不到图像字节的三条路全是死路(活体判别 P3/P4):
-//      - 原生 blob 插入只在"无人消费 paste"时发生(纯 contenteditable 探针页有);
-//        真实应用里 Lexical plain-text 的 PASTE_COMMAND 会 preventDefault 掉,
-//        插入被拦(v1 桥只盯野 img, 在真应用里永远等不到);
-//      - stopPropagation 放行原生插入也失败: 停止传播同时拦掉了 WebKit 的默认
-//        动作(v2 判别: gate 命中但野 img 始终不出现);
-//      - navigator.clipboard.read() 在 wry 下无权限管线, 直接 NotAllowedError。
+// 【图像粘贴】WebKitGTK 的 paste 事件对图像剪贴板完全空载荷(items/files/text
+// 全空, 前端 clipboardFiles 只认 file item → 静默无效); 页面侧取字节三条路皆死:
+//   - Lexical plain-text 的 PASTE_COMMAND preventDefault 掉 paste → 原生 blob
+//     插入被拦(v1 的野 img 观测通道在真应用里永远等不到);
+//   - stopPropagation 放行原生插入也失败: 停止传播同时拦掉 WebKit 默认动作(v2);
+//   - navigator.clipboard.read() 无权限管线 NotAllowedError、execCommand('Paste')
+//     返回 false(P4a/P4b)。
+// → 主通道: 壳进程 read_clipboard_image_png(arboard 直读剪贴板图像→PNG→base64),
+//   页面构造 File 重发合成 paste。次通道保留野 img 观测(无应用消费 paste 的
+//   上下文), 双通道按本次 paste 时间戳互斥去重。
 //
-// v3 主通道 = 壳进程字节通道: 空载荷 paste(图像剪贴板签名)时经 Tauri IPC 调
-// read_clipboard_image_png(arboard 直读系统剪贴板 → RGBA → PNG → base64),
-// 页面解码构造 File, 以带 clipboardData 的合成 paste 事件重发——Lexical
-// PASTE_COMMAND 鸭子类型收 clipboardData(应用 jsdom 测试同形态), 文档级 paste
-// 路由见 defaultPrevented/EDITABLE 会让路, 不双吃。非壳环境(无 __TAURI__)
-// 自动落到次通道。
+// 【文件拖拽/文件粘贴】WebKitGTK 的 OS 文件拖拽只投递 text/uri-list(+text/html),
+// types 无 'Files'、dataTransfer.files 恒空(活体取证: trusted dragover ×124,
+// types=["text/uri-list","text/html"], files=0)——应用 fileTransfer 过滤直接无视;
+// 更糟: 无人 preventDefault 时 WebKit 默认动作 = 拿 uri-list 导航整页(用户真机
+// 实证: 拖 markdown 进窗口 → 整窗变成乱码文档)。文件管理器 Ctrl+C 的剪贴板同理
+// (uri-list, 无 file item) → 粘贴文件也无效。
+// → 中继: 捕获阶段识别「trusted + uri-list 且无 Files」→ dragover preventDefault
+//   (放行 drop 并禁掉导航默认动作) → drop 取 file:// URI 列表 → 壳进程
+//   read_file_paths 读字节(base64) → 页面重建 File → 合成 drop/paste 重放给应用
+//   (应用只认 Files/file item, 合成事件带齐; P2 已证合成 drop 能正常变附件)。
+//   目录/超限(64MiB)/读失败由壳侧跳过并留痕。
 //
-// 次通道 = 观测者(v1 机制保留): composer 内冒出 blob: 野 img(无应用消费 paste
-// 的上下文)→ fetch 取字节 → 同样的合成 paste。两通道按"本次 paste"时间戳互斥,
-// 先到先服务, 后到丢弃, 不会双附件。
-//
-// 闸门只认"完全空载荷": 文本粘贴有 string item、文件管理器复制有 uri-list、
-// 正常文件粘贴有 file item——都原样放行, 应用行为不变; 空剪贴板 Ctrl+V 会白
-// 跑一次 IPC(剪贴板无图像 → Err → 静默), 无害。WebView2/Chromium 的 paste
-// 自带 file item, 闸门恒开, 本桥全程惰性。
+// 闸门只认各自签名, 其它一律原样放行: 文本粘贴(text item)、正常文件粘贴
+// (file item)、应用内部拖拽(自有 token 类型)、WebView2/Chromium(Files 齐全,
+// 所有闸门恒开) —— Windows 零影响。
 (() => {
   if (window.__dshPasteBridge) return;
   window.__dshPasteBridge = true;
@@ -42,70 +42,138 @@
   const COMPOSER = '[data-composer-input]';
   const WINDOW_MS = 2000; // paste 后多久之内出现的野 img 仍算「粘贴引起」
   let lastPasteAt = 0;
-  let ipcDispatchAt = 0;    // 主通道合成 paste 派发时刻(与次通道去重)
+  let ipcDispatchAt = 0;    // 图像主通道合成 paste 派发时刻(与观测通道去重)
   let watcherDispatchAt = 0;
-
-  // "" = 完全空(图像剪贴板签名); 否则 = 放行原因
-  const payloadEmpty = (cd) => {
-    try {
-      if (cd.files && cd.files.length > 0) return 'files:' + cd.files.length;
-      if (cd.items) {
-        for (const it of cd.items) {
-          if (it.kind === 'file' || it.kind === 'string') return 'item:' + it.kind + '/' + it.type;
-        }
-      }
-      if (cd.getData('text/plain')) return 'text/plain';
-      if (cd.getData('text/uri-list')) return 'text/uri-list';
-      return '';
-    } catch (e) {
-      return 'probe-error:' + String(e).slice(0, 60); // 读不动就按旧行为放行
-    }
-  };
-
-  const dispatchSyntheticPaste = (root, file) => {
-    const dt = new DataTransfer();
-    dt.items.add(file);
-    const ev = new Event('paste', { bubbles: true, cancelable: true });
-    Object.defineProperty(ev, 'clipboardData', { value: dt });
-    (root || document).dispatchEvent(ev);
-  };
 
   const tauriInvoke = () => {
     try {
       return window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
     } catch (e) { return null; }
   };
+  const b64ToBytes = (b64) => {
+    const bin = atob(String(b64));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  };
+  const composerInPath = (ev) => {
+    const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
+    for (const n of path) {
+      if (n instanceof Element && n.matches && n.matches(COMPOSER)) return n;
+    }
+    return null;
+  };
+  const parseFileUris = (text) => String(text || '').split(/\r?\n/)
+    .map((l) => l.trim()).filter((l) => l.startsWith('file://'));
+  const filesFromPayload = (list) => (list || []).map((f) =>
+    new File([b64ToBytes(f.b64)], f.name, { type: f.mime || 'application/octet-stream' }));
 
-  // —— 主通道: 壳进程读剪贴板图像 ——
+  // paste 载荷分类: '' = 完全空(图像剪贴板签名); 'uri-list' = 文件管理器复制;
+  // 其它字符串 = 放行原因(应用/引擎自己能处理)
+  const payloadClass = (cd) => {
+    try {
+      if (cd.files && cd.files.length > 0) return 'files:' + cd.files.length;
+      let textItem = false;
+      if (cd.items) {
+        for (const it of cd.items) {
+          if (it.kind === 'file') return 'item:file/' + it.type;
+          if (it.kind === 'string' && it.type !== 'text/uri-list') textItem = true;
+        }
+      }
+      if (textItem) return 'item:string/text';
+      if (cd.getData('text/plain')) return 'text/plain';
+      if (cd.getData('text/uri-list')) return 'uri-list';
+      return '';
+    } catch (e) {
+      return 'probe-error:' + String(e).slice(0, 60); // 读不动就按旧行为放行
+    }
+  };
+
+  // —— 图像主通道: 空载荷 paste → 壳读剪贴板图像 → 合成 paste ——
   document.addEventListener('paste', (ev) => {
     lastPasteAt = Date.now();
     const cd = ev.clipboardData;
     if (cd === null || cd === undefined) { blog('gate: no clipboardData'); return; }
-    const why = payloadEmpty(cd);
-    if (why !== '') { blog('gate: pass (' + why + ')'); return; }
+    const cls = payloadClass(cd);
+    if (cls !== '' && cls !== 'uri-list') { blog('gate: pass (' + cls + ')'); return; }
     const inv = tauriInvoke();
-    if (!inv) { blog('gate: no Tauri IPC, rely on watcher'); return; }
-    const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
-    let root = null;
-    for (const n of path) {
-      if (n instanceof Element && n.matches && n.matches(COMPOSER)) { root = n; break; }
+    if (inv === null) { blog('gate: no Tauri IPC, rely on watcher/native'); return; }
+    const root = composerInPath(ev);
+    if (cls === 'uri-list') {
+      // 文件粘贴中继: uri-list → 壳读字节 → File → 合成 paste(带 file item)
+      const uris = parseFileUris(cd.getData('text/uri-list'));
+      if (uris.length === 0) { blog('paste: uri-list without file:// entries, pass'); return; }
+      blog('paste: file relay ' + uris.length + ' uris');
+      inv('read_file_paths', { paths: uris }).then((list) => {
+        const files = filesFromPayload(list);
+        if (files.length === 0) { blog('paste: file relay got nothing readable'); return; }
+        const dt = new DataTransfer();
+        for (const f of files) dt.items.add(f);
+        const sev = new Event('paste', { bubbles: true, cancelable: true });
+        Object.defineProperty(sev, 'clipboardData', { value: dt });
+        (root || document).dispatchEvent(sev);
+        blog('paste: synthetic file paste dispatched (' + files.length + ')');
+      }).catch((e) => blog('paste: file relay failed ' + String(e).slice(0, 90)));
+      return;
     }
+    // cls === '': 图像剪贴板签名
     blog('ipc: read clipboard image (target=' + (root ? 'composer' : 'document') + ')');
     inv('read_clipboard_image_png').then((b64) => {
       if (watcherDispatchAt > lastPasteAt) { blog('ipc: watcher served first, skip'); return; }
-      const bin = atob(String(b64));
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const bytes = b64ToBytes(b64);
       const file = new File([bytes], 'pasted-image.png', { type: 'image/png' });
       ipcDispatchAt = Date.now();
-      dispatchSyntheticPaste(root, file);
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      const sev = new Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(sev, 'clipboardData', { value: dt });
+      (root || document).dispatchEvent(sev);
       blog('ipc: synthetic paste dispatched (' + bytes.length + 'B png)');
     }).catch((e) => {
       blog('ipc: no image/failed (' + String(e).slice(0, 90) + ')');
     });
   }, true);
 
-  // —— 次通道: 观测者(野 blob img → fetch → 合成 paste) ——
+  // —— 文件拖拽中继: trusted + uri-list 且无 Files 的 OS 拖拽 ——
+  const isOsUriDrag = (ev) => {
+    if (!ev.isTrusted) return false;
+    const dt = ev.dataTransfer;
+    if (!dt) return false;
+    try {
+      const types = [...dt.types];
+      return types.includes('text/uri-list') && !types.includes('Files');
+    } catch (e) { return false; }
+  };
+  // dragover 必须 preventDefault: 否则 WebKit 默认动作 = 拖放即整页导航到被拖
+  // 文件(用户真机实证: 拖 markdown → 整窗变乱码文档), 且 drop 事件根本不会来。
+  document.addEventListener('dragover', (ev) => {
+    if (!isOsUriDrag(ev)) return;
+    ev.preventDefault();
+    try { ev.dataTransfer.dropEffect = 'copy'; } catch (e) { /* 只读 types 失败无碍 */ }
+  }, true);
+  document.addEventListener('drop', (ev) => {
+    if (!isOsUriDrag(ev)) return;
+    ev.preventDefault();      // 拦掉导航默认动作
+    ev.stopPropagation();     // 应用过滤本就会无视, 双保险
+    let text = '';
+    try { text = ev.dataTransfer.getData('text/uri-list') || ''; } catch (e) { /* 空转 */ }
+    const uris = parseFileUris(text);
+    if (uris.length === 0) { blog('drop: uri-list without file:// entries'); return; }
+    const inv = tauriInvoke();
+    if (inv === null) { blog('drop: no IPC'); return; }
+    blog('drop: relay ' + uris.length + ' uris');
+    inv('read_file_paths', { paths: uris }).then((list) => {
+      const files = filesFromPayload(list);
+      if (files.length === 0) { blog('drop: nothing readable'); return; }
+      const dt = new DataTransfer();
+      for (const f of files) dt.items.add(f);
+      const sev = new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true });
+      document.dispatchEvent(sev);
+      blog('drop: synthetic drop dispatched (' + files.length + ' files)');
+    }).catch((e) => blog('drop: relay failed ' + String(e).slice(0, 90)));
+  }, true);
+
+  // —— 图像次通道: 观测者(野 blob img → fetch → 合成 paste) ——
   const extOf = (type) => {
     const m = /^image\/([a-z0-9.+-]+)/i.exec(type || '');
     const ext = m ? m[1] : 'png';
@@ -126,8 +194,12 @@
       blog('watcher: fetched blob ' + blob.size + 'B ' + blob.type);
       const file = new File([blob], 'pasted-image.' + extOf(blob.type), { type: blob.type || 'image/png' });
       watcherDispatchAt = Date.now();
-      dispatchSyntheticPaste(root, file);
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      const sev = new Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(sev, 'clipboardData', { value: dt });
       img.remove();
+      root.dispatchEvent(sev);
       blog('watcher: synthetic paste dispatched');
     } catch (e) {
       blog('watcher: FAILED ' + String(e).slice(0, 120));

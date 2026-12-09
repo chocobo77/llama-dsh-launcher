@@ -1,7 +1,7 @@
 {
   "$schema": "gen/schemas/desktop-schema.json",
   "identifier": "host-page-links",
-  "description": "The DSH Web GUI runs on the Host's own origin, which Tauri classifies as a remote IPC origin. This capability grants that page exactly two commands: opening an http(s) link in the system browser (login popups, help links), and reading a clipboard image as PNG base64 for the WebKitGTK paste bridge (read_clipboard_image_png; image-only, read-only). Loopback hosts only: a Host bound to another address needs its origin added to the pattern list.",
+  "description": "The DSH Web GUI runs on the Host's own origin, which Tauri classifies as a remote IPC origin. This capability grants that page exactly two commands: opening an http(s) link in the system browser (login popups, help links), and the loopback-only read channels of the WebKitGTK engine-diff bridge: clipboard image as PNG base64 (read_clipboard_image_png) and dropped/pasted file bytes by file:// URI (read_file_paths) — read-only, no writes. Loopback hosts only: a Host bound to another address needs its origin added to the pattern list.",
   "windows": ["main"],
   "remote": {
     "urls": [
@@ -11,5 +11,5 @@
       "https://localhost:*"
     ]
   },
-  "permissions": ["allow-open-external", "allow-read-clipboard-image-png"]
+  "permissions": ["allow-open-external", "allow-read-clipboard-image-png", "allow-read-file-paths"]
 }

@@ -929,6 +929,7 @@ dependencies = [
  "arboard",
  "base64 0.23.1",
  "libc",
+ "percent-encoding",
  "png",
  "serde",
  "serde_json",

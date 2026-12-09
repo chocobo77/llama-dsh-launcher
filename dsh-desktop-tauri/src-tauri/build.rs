@@ -14,6 +14,7 @@ fn main() {
                 "quit_app",
                 "open_external",
                 "read_clipboard_image_png",
+                "read_file_paths",
             ]),
         ),
     )
