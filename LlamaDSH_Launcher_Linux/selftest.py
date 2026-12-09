@@ -7074,7 +7074,143 @@ finally:
     updates._mirror_urls = _real_mirror50
     updates._git_fetch_budget = _real_budget50
     if _env50_old is not None:
-        os.environ["LLAMADSH_GIT_MIRROR"] = _env50_oldshutil.rmtree(_SELFTEST_HOME, ignore_errors=True)
+        os.environ["LLAMADSH_GIT_MIRROR"] = _env50_old
+# ============================================================
+# §51 本地改动挡合并的自动 stash 闸在中文 locale 下必须照常触发
+# (2026-12-09 真机事故: 桌面 LANG=zh_CN 时 git 报「您对下列文件的本地修改将被合并
+# 操作覆盖」, 而 _local_changes_blocked 只认英文子串 → stash 闸不触发 → 更新卡死在
+# 镜像合并分支的误报「可能有本地提交/历史分叉」)。行为级: file:// 本地远端(不碰网络)
+# + 真 git + LANG=zh_CN.UTF-8 环境; 测内反向对照: 剥掉 LC_ALL 强制 → 同场景必须失败
+# 且中文原样透出。夹具要点: seed 两提交避开 _dsh_is_snapshot 单提交初筛(否则走
+# reset --hard 对齐路径, 脏树直接拒绝, 测的不是 stash 闸)。
+# ============================================================
+_fx51 = os.path.join(_tmp, "zh51")
+_seed51 = os.path.join(_fx51, "seed")
+_remote51 = os.path.join(_fx51, "remote.git")
+_local51 = os.path.join(_fx51, "local")
+os.makedirs(_seed51, exist_ok=True)
+
+
+def _g51(cwd, *args):
+    return subprocess.run(["git", "-C", cwd] + list(args), capture_output=True, text=True,
+                          timeout=60, env=dict(os.environ, LC_ALL="C"))
+
+
+def _w51(path, text):
+    f = io.open(path, "w")
+    f.write(text)
+    f.close()
+
+
+_lang51_old = os.environ.get("LANG")
+os.environ["LANG"] = "zh_CN.UTF-8"
+_real_git_env51 = updates._git_env
+try:
+    # 探针: 本机 git 是否装了 zh_CN 翻译(没装的机器上反向对照退化为固定行为, 跳过断言)
+    _zh51 = subprocess.run(["git", "status"], cwd=_fx51, capture_output=True, text=True,
+                           timeout=15, env=dict(os.environ)).stderr
+    _zh51_ok = "不是 Git 仓库" in _zh51
+    # 夹具: seed(file.txt 五行版)两提交 → bare 远端 → clone; 远端改末行,
+    # 本地未提交改动在首行——中间隔未改行, pop 才能干净三方合并
+    # (git 2.53 实测: 双方改相邻行(即便不同行)会被判成一个冲突块, 夹具必须隔开)
+    _ftxt51 = os.path.join(_seed51, "file.txt")
+    _w51(_ftxt51, "l1\nl2\nl3\nl4\nl5\n")
+    _w51(os.path.join(_seed51, "other.txt"), "o\n")
+    _g51(_seed51, "init", "-q", "-b", "master")
+    _g51(_seed51, "config", "user.email", "t51@example.com")
+    _g51(_seed51, "config", "user.name", "t51")
+    _g51(_seed51, "add", "-A")
+    _g51(_seed51, "commit", "-q", "-m", "c1")
+    _g51(_seed51, "commit", "-q", "--allow-empty", "-m", "c2")
+    _g51(_fx51, "init", "-q", "--bare", "-b", "master", _remote51)
+    _g51(_seed51, "remote", "add", "origin", _remote51)
+    _g51(_seed51, "push", "-q", "origin", "master")
+    _g51(_fx51, "clone", "-q", _remote51, _local51)
+    _a51 = _g51(_local51, "rev-parse", "HEAD").stdout.strip()
+    _w51(_ftxt51, "l1\nl2\nl3\nl4\nL5-remote\n")
+    _g51(_seed51, "commit", "-aq", "-m", "B")
+    _g51(_seed51, "push", "-q", "origin", "master")
+    _b51 = _g51(_seed51, "rev-parse", "master").stdout.strip()
+    _w51(os.path.join(_local51, "file.txt"), "L1-local\nl2\nl3\nl4\nl5\n")
+
+    # §51.1 修复码 + zh_CN 环境: stash 闸必须触发, ff 完成, 改动恢复, stash 清空
+    _logs51 = []
+    _ok51, _msg51 = updates.dsh_pull(_local51, log=lambda t: _logs51.append(t))
+    _head51 = _g51(_local51, "rev-parse", "HEAD").stdout.strip()
+    _st51 = _g51(_local51, "stash", "list").stdout.strip()
+    _ft51 = io.open(os.path.join(_local51, "file.txt")).read()
+    check("§51.1 zh_CN locale 下自动 stash 闸照常触发: pull 成功, HEAD 到上游, 本地改动恢复, stash 清空",
+          _ok51 is True and _head51 == _b51 and _st51 == ""
+          and _ft51 == "L1-local\nl2\nl3\nl4\nL5-remote\n"
+          and any("自动 stash" in t for t in _logs51),
+          "ok=%r head=%s/%s stash=%r ft=%r" % (_ok51, _head51[:8], _b51[:8], _st51[:40], _ft51[:40]))
+
+    # §51.2 反向对照: 重建现场 → 剥掉 LC_ALL 强制(事故形态) → 必失败且中文原样透出
+    _g51(_local51, "reset", "--hard", "-q", _a51)
+    _w51(os.path.join(_local51, "file.txt"), "L1-local\nl2\nl3\nl4\nl5\n")
+    updates._git_env = lambda: dict(os.environ)
+    try:
+        _ok51b, _msg51b = updates.dsh_pull(_local51, log=lambda t: None)
+    finally:
+        updates._git_env = _real_git_env51
+    _head51b = _g51(_local51, "rev-parse", "HEAD").stdout.strip()
+    _st51b = _g51(_local51, "stash", "list").stdout.strip()
+    _ft51b = io.open(os.path.join(_local51, "file.txt")).read()
+    check("§51.2 反向对照: 剥 LC_ALL 后同场景必失败, 中文原样透出且不动 HEAD/stash/工作区",
+          (not _zh51_ok)
+          or (_ok51b is False and "本地修改" in _msg51b and _head51b == _a51
+              and _st51b == "" and _ft51b == "L1-local\nl2\nl3\nl4\nl5\n"),
+          "" if _zh51_ok else "本机 git 无 zh_CN 翻译, 对照跳过(探针: %r)" % _zh51[:60])
+    # §51.3 第二起事故形态(2026-12-09 用户真机): 直连不通时首拉报网络错(而非本地改动
+    # 错), 直连侧 stash 闸不触发; 镜像 fetch 成功后在脏树上 merge 又被本地改动挡。
+    # 夹具: origin 指向不存在路径(pull 必报网络错) + 桩 _mirror_urls 指向真 bare 远端
+    # (镜像 fetch 可用, 不碰网络)。镜像合并必须走与直连同款的本地改动 stash 闸。
+    _g51(_local51, "reset", "--hard", "-q", _a51)
+    _w51(os.path.join(_local51, "file.txt"), "L1-local\nl2\nl3\nl4\nl5\n")
+    _g51(_local51, "remote", "set-url", "origin", os.path.join(_fx51, "dead-origin.git"))
+    _real_mirror51 = updates._mirror_urls
+    updates._mirror_urls = lambda origin: [_remote51]
+    try:
+        _logs51c = []
+        _ok51c, _msg51c = updates.dsh_pull(_local51, log=lambda t: _logs51c.append(t))
+    finally:
+        updates._mirror_urls = _real_mirror51
+    _head51c = _g51(_local51, "rev-parse", "HEAD").stdout.strip()
+    _st51c = _g51(_local51, "stash", "list").stdout.strip()
+    _ft51c = io.open(os.path.join(_local51, "file.txt")).read()
+    check("§51.3 直连不通(首拉报网络错)→ 镜像合并同走本地改动 stash 闸: 更新成功, 改动恢复",
+          _ok51c is True and _head51c == _b51 and _st51c == ""
+          and _ft51c == "L1-local\nl2\nl3\nl4\nL5-remote\n"
+          and any("自动 stash" in t for t in _logs51c),
+          "ok=%r head=%s/%s stash=%r msg=%r" % (_ok51c, _head51c[:8], _b51[:8], _st51c[:40], _msg51c[:60]))
+
+    # §51.4 反向对照: 闸眼瞎(_local_changes_blocked 恒假 ≈ 旧码镜像路径无闸) → 同场景
+    # 必失败且报"无法快进合并", HEAD/工作区/stash 都不动
+    _g51(_local51, "reset", "--hard", "-q", _a51)
+    _w51(os.path.join(_local51, "file.txt"), "L1-local\nl2\nl3\nl4\nl5\n")
+    _real_blocked51 = updates._local_changes_blocked
+    updates._local_changes_blocked = lambda t: False
+    updates._mirror_urls = lambda origin: [_remote51]
+    try:
+        _ok51d, _msg51d = updates.dsh_pull(_local51, log=lambda t: None)
+    finally:
+        updates._local_changes_blocked = _real_blocked51
+        updates._mirror_urls = _real_mirror51
+    _head51d = _g51(_local51, "rev-parse", "HEAD").stdout.strip()
+    _st51d = _g51(_local51, "stash", "list").stdout.strip()
+    _ft51d = io.open(os.path.join(_local51, "file.txt")).read()
+    check("§51.4 反向对照: 闸眼瞎同场景必失败(回到历史分叉误报), HEAD/工作区/stash 不动",
+          _ok51d is False and "可能有本地提交/历史分叉" in _msg51d
+          and _head51d == _a51 and _st51d == ""
+          and _ft51d == "L1-local\nl2\nl3\nl4\nl5\n",
+          "ok=%r msg=%r" % (_ok51d, _msg51d[:80]))
+finally:
+    updates._git_env = _real_git_env51
+    if _lang51_old is None:
+        os.environ.pop("LANG", None)
+    else:
+        os.environ["LANG"] = _lang51_old
+shutil.rmtree(_SELFTEST_HOME, ignore_errors=True)
 shutil.rmtree(_tmp, ignore_errors=True)
 
 print()

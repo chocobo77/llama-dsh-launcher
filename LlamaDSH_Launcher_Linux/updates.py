@@ -181,7 +181,7 @@ def detect_repo(checkout_root):
     """git remote origin → GitHub owner/repo(检查更新可直接当 Repo 用); 非 GitHub 返回 None。"""
     try:
         r = subprocess.run(["git", "-C", checkout_root, "remote", "get-url", "origin"],
-                           capture_output=True, text=True, timeout=8)
+                           capture_output=True, text=True, timeout=8, env=_git_env())
     except Exception:
         return None
     url = ((r.stdout or "") + (r.stderr or "")).strip()
@@ -397,9 +397,23 @@ def variant_prefix(variant, repo):
 
 # ================================================================== DSH 更新
 
+def _git_env():
+    """git 子进程统一 C locale。桌面 LANG=zh_CN 时 git 报「您对下列文件的本地修改将被合并
+    操作覆盖」等中文文案, 而 _local_changes_blocked / "no local changes to save" 两处检测
+    按英文子串判定——2026-12-09 真机事故: 中文一个都命不中, 自动 stash 闸不触发, 更新卡死
+    在「镜像已获取上游,但本地无法快进合并(可能有本地提交/历史分叉)」的误报分支; 同一
+    locale 错位若发生在 stash 输出上, 还会把「无可 stash」误判成「已 stash」, 随后 pop
+    弹掉用户旧的无关 stash。LC_ALL=C 让输出恒为规范英文, 检测与 locale 解耦——比逐条匹配
+    多语言子串稳(翻译文案随 git 版本漂移, 且 stash 误判有数据安全问题)。所有 git 调用
+    必须过这里(§51 行为级回归咬住)。"""
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    return env
+
+
 def _git(cwd, *args, timeout=15):
     r = subprocess.run(["git", "-C", cwd] + list(args), capture_output=True, text=True,
-                       timeout=timeout)
+                       timeout=timeout, env=_git_env())
     return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
 
 
@@ -542,7 +556,7 @@ def _git_fetch_budget(args, cwd, timeout):
     """
     _pack_scan_snapshot(cwd)
     p = subprocess.Popen(["git"] + list(args), cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         text=True, start_new_session=True)
+                         text=True, start_new_session=True, env=_git_env())
     timed_out = False
     try:
         _, err = p.communicate(timeout=timeout)
@@ -608,7 +622,8 @@ def _dsh_fetch(dsh_dir, direct_timeout=120):
         return "origin/%s", ""
     try:
         origin = subprocess.run(["git", "remote", "get-url", "origin"], cwd=dsh_dir,
-                                capture_output=True, text=True, timeout=15).stdout.strip()
+                                capture_output=True, text=True, timeout=15,
+                                env=_git_env()).stdout.strip()
     except Exception:
         origin = ""
     tried, errs = [], []
@@ -722,18 +737,21 @@ def dsh_check_update(dsh_dir):
         return {"error": fetch_err, "cause": "network"}
     try:
         branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=dsh_dir,
-                                capture_output=True, text=True, timeout=15).stdout.strip()
+                                capture_output=True, text=True, timeout=15,
+                                env=_git_env()).stdout.strip()
         if branch == "HEAD":
             return {"error": "仓库处于 detached HEAD 状态,无法比对更新", "cause": "detached"}
         head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=dsh_dir,
-                              capture_output=True, text=True, timeout=15).stdout.strip()
+                              capture_output=True, text=True, timeout=15,
+                              env=_git_env()).stdout.strip()
         upstream = remote_ref % branch
         # 单提交但与上游有共同祖先(典型: --depth 1 浅克隆): 走普通 pull 路径, 不进快照对齐。
         # behind 先照常比较; 只是**浅克隆的比较不完整**(没抓全历史), 在响应里声明 shallow,
         # 前端不拿这个数说"已是最新", 而是提示"深化后再拉"(dsh_pull 对浅克隆先 --deepen)。
         shallow = _dsh_is_snapshot(dsh_dir) and not _dsh_unrelated(dsh_dir, remote_ref, branch)
         rl = subprocess.run(["git", "rev-list", "--left-right", "--count", "HEAD...%s" % upstream],
-                            cwd=dsh_dir, capture_output=True, text=True, timeout=30)
+                            cwd=dsh_dir, capture_output=True, text=True, timeout=30,
+                            env=_git_env())
         if rl.returncode != 0:
             # 2026-12-06 审查发现: 失败不能按 0/0 走 —— 本地分支名不叫 master/main 而上游只有
             # master 时, 旧代码会把"没比上"报成"已是最新", 永远不给更新入口
@@ -790,7 +808,7 @@ def _cleanup_git_lock(repo_dir):
 def _run_git(repo_dir, args, timeout):
     try:
         r = subprocess.run(["git"] + args, cwd=repo_dir,
-                           capture_output=True, text=True, timeout=timeout)
+                           capture_output=True, text=True, timeout=timeout, env=_git_env())
         return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
     except subprocess.TimeoutExpired:
         if _cleanup_git_lock(repo_dir):
@@ -850,7 +868,12 @@ def _mirror_urls(origin):
 
 
 def _local_changes_blocked(git_output):
-    """git 输出表明合并被本地未提交改动挡住。"""
+    """git 输出表明合并被本地未提交改动挡住。
+
+    只认英文子串是**有意的**: 所有 git 调用经 _git_env() 强制 LC_ALL=C, 输出恒为规范英文
+    (2026-12-09 事故: 桌面 zh_CN locale 下中文输出命不中本判定, 自动 stash 闸失效)。
+    不要改成匹配多语言文案——翻译随 git 版本漂移, 且同族的 stash 判定误翻有弹错 stash
+    的数据安全问题。§51 在 zh_CN 环境下做行为级回归。"""
     t = (git_output or "").lower()
     return ("would be overwritten" in t or "please commit your changes" in t
             or "local changes" in t)
@@ -920,6 +943,18 @@ def dsh_pull(dsh_dir, log=None):
                 mrc2, head = _run_git(dsh_dir, ["rev-parse", "FETCH_HEAD"], 15)
                 if mrc2 == 0 and re.fullmatch(r"[0-9a-f]{40}", head):
                     mmrc, mmerge = _run_git(dsh_dir, ["merge", "--ff-only", head], 120)
+                    if mmrc > 0 and _local_changes_blocked(mmerge) and not stashed:
+                        # 镜像合并也被本地未提交改动挡(2026-12-09 第二起事故): 直连不通时
+                        # 首拉报的是网络错而非本地改动错, 上面的 stash 闸不触发, 这里脏树
+                        # 直接 merge 必被挡, 还误报"可能有本地提交/历史分叉"。与直连同闸:
+                        # stash → merge → pop(stashed=True 说明工作区已干净, 不会再被挡,
+                        # 合并结果按原路处理; stash 本身失败则落到下方如实归因)。
+                        rc2, out2 = _run_git(dsh_dir, ["stash", "push", "-u", "-m", "LlamaDSH auto-stash before update"], 60)
+                        if rc2 == 0:
+                            if "no local changes to save" not in out2.lower():
+                                stashed = True
+                                log("[更新] 检测到本地未提交改动,已自动 stash(更新完成后自动恢复)")
+                            mmrc, mmerge = _run_git(dsh_dir, ["merge", "--ff-only", head], 120)
                     if mmrc == 0:
                         if stashed:
                             _stash_pop_safe(dsh_dir, log)
@@ -927,7 +962,10 @@ def dsh_pull(dsh_dir, log=None):
                         return True, "镜像更新成功(%s): %s" % (candidate, head[:8])
                     if stashed:
                         _stash_pop_safe(dsh_dir, log)  # 合并仍失败: 先还原工作区
-                    return False, "镜像已获取上游,但本地无法快进合并(可能有本地提交/历史分叉):\n" + mmerge[-800:]
+                    why = ("本地未提交改动挡住快进合并(自动 stash 也失败, 改动仍在工作区)"
+                           if _local_changes_blocked(mmerge) else
+                           "可能有本地提交/历史分叉")
+                    return False, "镜像已获取上游,但%s:\n" % why + mmerge[-800:]
                 break
             last_mirror_err = mout
         if stashed:
