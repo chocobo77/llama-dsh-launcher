@@ -434,6 +434,44 @@ fn open_external(app: AppHandle, url: String) -> Result<(), String> {
     open_http(&app, &url)
 }
 
+/// 图像粘贴桥的字节通道(Linux 专属; 信任栅栏与 `open_external` 同级: 仅
+/// `capabilities/host-page.json` 的 loopback Host 页可达, 只读剪贴板图像、不写)。
+/// WebKitGTK 的 paste 事件从不携带剪贴板图像(items 恒空, 活体判别 P3),
+/// `navigator.clipboard.read()` 在 wry 下无权限管线(NotAllowedError), 拦
+/// propagation 也换不来引擎原生 blob 插入(停止传播同时拦掉默认动作)——
+/// 唯一字节来源 = 壳进程直读系统剪贴板。返回 PNG 的 base64: 裸 RGBA 走
+/// serde_json IPC 会膨胀 ~4 倍(4K 截图几十 MB), PNG 压缩后 base64 仅 ~1.4 倍。
+#[tauri::command]
+fn read_clipboard_image_png() -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut clipboard = arboard::Clipboard::new()
+            .map_err(|e| format!("剪贴板打开失败: {e}"))?;
+        let image = clipboard
+            .get_image()
+            .map_err(|e| format!("剪贴板无图像: {e}"))?;
+        let mut png_bytes: Vec<u8> = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, image.width as u32, image.height as u32);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder
+                .write_header()
+                .map_err(|e| format!("PNG 头写入失败: {e}"))?;
+            writer
+                .write_image_data(&image.bytes)
+                .map_err(|e| format!("PNG 数据写入失败: {e}"))?;
+            writer.finish().map_err(|e| format!("PNG 收尾失败: {e}"))?;
+        }
+        use base64::Engine as _;
+        Ok(base64::engine::general_purpose::STANDARD.encode(&png_bytes))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("read_clipboard_image_png 仅 Linux(WebKitGTK 粘贴桥)".to_string())
+    }
+}
+
 /// Tray icon kept for the shell's own notices: a hidden session has no window
 /// to report a failure in, and the tooltip is the only surface it sees.
 static TRAY: OnceLock<TrayIcon> = OnceLock::new();
@@ -671,7 +709,8 @@ pub fn run() {
             restart_server_cmd,
             check_update_cmd,
             quit_app,
-            open_external
+            open_external,
+            read_clipboard_image_png
         ])
         .build(tauri::generate_context!())
         .expect("error while building dsh-desktop-tauri");
@@ -1407,5 +1446,35 @@ mod tests {
         assert!(!same_origin(&"http://127.0.0.1:3081/".parse().unwrap(), &host));
         assert!(!same_origin(&"https://127.0.0.1:3080/".parse().unwrap(), &host));
         assert!(!same_origin(&"http://example.com/".parse().unwrap(), &host));
+    }
+
+    /// 粘贴桥字节通道回环: 置 2x1 红/蓝图像进剪贴板 → 命令读回 → base64 解码
+    /// → PNG 魔数 + IHDR 尺寸一致。剪贴板依赖会话环境, headless 下静默跳过。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clipboard_image_png_roundtrip() {
+        use base64::Engine as _;
+        let mut cb = match arboard::Clipboard::new() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skip (no clipboard): {e}");
+                return;
+            }
+        };
+        let rgba: Vec<u8> = vec![255, 0, 0, 255, 0, 0, 255, 255];
+        let img = arboard::ImageData { width: 2, height: 1, bytes: rgba.into() };
+        if cb.set_image(img).is_err() {
+            eprintln!("skip (set_image failed)");
+            return;
+        }
+        let b64 = read_clipboard_image_png().expect("command should succeed");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&b64)
+            .expect("base64 decode");
+        assert_eq!(&bytes[1..4], b"PNG", "PNG magic");
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
+        let reader = decoder.read_info().expect("png info");
+        let info = reader.info();
+        assert_eq!((info.width, info.height), (2, 1));
     }
 }

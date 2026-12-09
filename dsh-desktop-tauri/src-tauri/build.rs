@@ -13,6 +13,7 @@ fn main() {
                 "check_update_cmd",
                 "quit_app",
                 "open_external",
+                "read_clipboard_image_png",
             ]),
         ),
     )

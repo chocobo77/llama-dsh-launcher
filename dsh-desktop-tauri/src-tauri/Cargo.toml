@@ -32,6 +32,17 @@ tauri-plugin-updater = "2"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# WebKitGTK 图像粘贴桥的字节通道(仅 Linux: 桥在 WebView2/Chromium 上惰性):
+# arboard 读系统剪贴板图像(wayland data-control 显式加开 + 内建 x11rb 双后端;
+# get_image/set_image 被 image-data 特性门控, 默认特性保留 —— Linux 上只多拉
+# image 树, objc2/windows-sys 都是 mac/windows target 门控不参与编译)。
+# png+base64 把 RGBA 压成 PNG 再编码 —— serde_json IPC 下裸 RGBA 会膨胀 ~4 倍
+# (4K 截图几十 MB)。
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3.7", features = ["wayland-data-control"] }
+png = "0.18"
+base64 = "0.23"
+
 [profile.release]
 codegen-units = 1
 lto = true
