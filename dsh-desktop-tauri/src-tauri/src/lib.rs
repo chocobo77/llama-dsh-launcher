@@ -326,7 +326,13 @@ fn create_main_window(app: &AppHandle, url: &str, size: (f64, f64)) -> tauri::Re
         // an `about:blank` popup and navigates it later, which a native
         // webview cannot do — without this bridge the sign-in click silently
         // dies. Mirrors the Electron shell's openExternal handling.
+        // UA 掩码必须最先跑: 页面脚本(Lexical 等)在模块求值时就读 UA 定引擎旗标。
+        .initialization_script(UA_MASK_JS)
         .initialization_script(EXTERNAL_LINKS_JS)
+        // WebKitGTK 图像粘贴桥(见 paste_bridge.js 头部说明): 引擎不给 paste
+        // 事件塞 file item、转而原生插入 blob img —— 壳侧把这条签名桥回
+        // 应用自己的附件链路; WebView2/Chromium 上全程惰性。
+        .initialization_script(PASTE_BRIDGE_JS)
         .build()?;
     if let Some(splash) = app.get_webview_window(SPLASH_LABEL) {
         let _ = splash.destroy();
@@ -413,6 +419,13 @@ const EXTERNAL_LINKS_JS: &str = r#"
   };
 })();
 "#;
+
+/// WebKitGTK 图像粘贴桥: 独立文件便于与诊断 harness 共用同一份脚本。
+const PASTE_BRIDGE_JS: &str = include_str!("paste_bridge.js");
+
+/// WebKitGTK UA 掩码(见 ua_mask.js 头部说明): 去掉 Version token, 阻断
+/// Lexical 的 IS_SAFARI 误判链; 独立文件同上, 便于 harness 共用。
+const UA_MASK_JS: &str = include_str!("ua_mask.js");
 
 /// Opens an http(s) URL in the system default browser. Remote (Host-page)
 /// origins reach it only through `capabilities/host-page.json`.
