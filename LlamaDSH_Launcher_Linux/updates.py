@@ -879,14 +879,78 @@ def _local_changes_blocked(git_output):
             or "local changes" in t)
 
 
-def _stash_pop_safe(repo_dir, log):
-    """恢复 stash;pop 冲突时 git 本就不丢弃条目,提示手动处理。"""
+def _stash_head(repo_dir):
+    """refs/stash 栈顶条目 SHA;仓库没有 stash 条目时返回空串。"""
+    rc, out, _ = _git(repo_dir, "rev-parse", "-q", "--verify", "refs/stash")
+    return out.strip() if rc == 0 else ""
+
+
+def _collect_unmerged(repo_dir):
+    """解析 git status --porcelain -z 里的未合并(冲突)文件列表。
+
+    -z 是 NUL 分帧、路径不转义(真 git 实测 "UU <path>\\0");未合并码 = XY 含 U 或
+    AA/DD。用索引状态判定而不解析 git 文案——文案随 locale/版本漂移(与
+    _local_changes_blocked 的 LC_ALL=C 教训同源)。"""
+    rc, out, _ = _git(repo_dir, "status", "--porcelain", "-z")
+    files = []
+    if rc != 0:
+        return files
+    for seg in (out or "").split("\0"):
+        if len(seg) < 4:
+            continue
+        code = seg[:2]
+        if "U" in code or code in ("AA", "DD"):
+            files.append(seg[3:])
+    return files
+
+
+def dsh_rebuild_guard(dsh_dir):
+    """重建前置闸(2026-12-09 Windows 侧事件汇报同步, e33774f 同形): 工作区有未解决
+    合并冲突(UU/AA/DD 等)时 pnpm 必踩冲突标记(package.json JSON 解析失败 → 重建
+    失败)。更新链的 pop 冲突已在 dsh_pull 层拦截, 本闸覆盖其余路径(手动「🔨 重建
+    DSH」、Agent API、外部 git 操作留下的现场)。返回拒绝文案(含文件列表), 无冲突
+    放行;git 本身跑不动时不拦截(fail-open——仓库都坏了重建自会响亮地失败)。"""
+    conflicts = _collect_unmerged(dsh_dir)
+    if not conflicts:
+        return ""
+    return ("无法重建: DSH 工作区存在未解决的合并冲突:\n%s\n\n"
+            "请先处理冲突(解决后 git add, 或 git checkout HEAD -- <文件> 放弃本地版本), 再重建。"
+            % "\n".join(conflicts))
+
+
+def _stash_pop_safe(repo_dir, sha, log):
+    """只恢复本次创建的那一条;pop 冲突时还原冲突文件并返回冲突列表。
+
+    栈顶不是本次条目(空弹、或中途 stash 栈被别的会话动过)就跳过 pop——否则弹出的
+    是用户与本次无关的 stash@{0} 并在成功后把它删掉(Windows StashPopSafe 的 sha
+    比对同语义)。pop 冲突处置(Windows 侧 2026-12-09 事件汇报同步): git 已把冲突
+    标记写进工作区并保留 stash 条目;收集未合并文件 → checkout HEAD -- 还原为更新
+    后上游版本(工作区恢复可构建), 改动完整保留在 stash 条目里绝不丢弃。返回冲突
+    文件列表(空 = 无冲突可拦), 调用方不得据此把更新报成完全成功。"""
+    if not sha or len(sha) < 40:
+        return []
+    if _stash_head(repo_dir) != sha:
+        log("[更新] ⚠ stash 栈顶不是本次自动 stash 的条目,已跳过 pop(用户 stash 未改动,本次改动仍在 %s)" % sha[:12])
+        return []
     rc, out = _run_git(repo_dir, ["stash", "pop"], 60)
     if rc == 0:
         log("[更新] 本地未提交改动已恢复(stash pop)")
-    else:
-        log("[更新] ⚠ 更新完成,但本地改动恢复时有冲突——改动仍保留在 stash 中。"
-            "请在 DSH 目录手动执行 git stash pop 处理:\n" + out[-500:])
+        return []
+    conflicts = _collect_unmerged(repo_dir)
+    if not conflicts:
+        # 非冲突的其它失败(如 untracked 恢复失败): 维持旧提示, 不做还原动作
+        log("[更新] ⚠ 更新完成,但本地改动恢复失败——改动仍保留在 stash 中。请在 DSH 目录手动处理:\n" + out[-500:])
+        return []
+    rc2, out2 = _run_git(repo_dir, ["checkout", "HEAD", "--"] + conflicts, 60)
+    log("[更新] ⚠ 本地改动与上游改动冲突,无法自动恢复(冲突文件: %s)\n"
+        "   改动完整保留在 stash 条目 %s(git stash list 可见);冲突文件已%s\n"
+        "   恢复办法: git stash show -p %s 查看改动后手动重新应用需要的部分。\n"
+        "   本次更新不会报为完全成功——请先处理冲突。" % (
+            ", ".join(conflicts), sha[:12],
+            "还原为更新后的上游版本,工作区可构建。" if rc2 == 0 else
+            "还原失败(git checkout HEAD -- 报错),请手动处理:" + out2[-200:],
+            sha[:12]))
+    return conflicts
 
 
 def dsh_pull(dsh_dir, log=None):
@@ -915,21 +979,35 @@ def dsh_pull(dsh_dir, log=None):
         return _dsh_resync_snapshot(dsh_dir, log)
     rc, out = _run_git(dsh_dir, ["pull", "--ff-only"], 240)
     stashed = False
+    stash_sha = ""
     if rc == 0:
         return True, out[-500:]
     if rc > 0 and _local_changes_blocked(out):
         # 本地补丁挡住快进: stash 带标记,更新完自动恢复,绝不丢弃。
         # -u 连未跟踪文件一起收进 stash(untracked 挡 merge 是常见形态);
-        # "No local changes to save" 视为无可 stash,不置 stashed 标记
+        # 是否真产生条目按 refs/stash 前后位移判定(Windows TryStash 同形), 不解析
+        # push 文案——"No local changes to save" 时 push 也返回 0, 误判成已 stash
+        # 会让随后 pop 弹掉用户与本次无关的 stash@{0} 并把它删掉
+        sha_before = _stash_head(dsh_dir)
         rc2, out2 = _run_git(dsh_dir, ["stash", "push", "-u", "-m", "LlamaDSH auto-stash before update"], 60)
         if rc2 != 0:
             return False, "本地有未提交改动且自动 stash 失败:\n" + out2[-400:]
-        if "no local changes to save" not in out2.lower():
+        sha_after = _stash_head(dsh_dir)
+        if sha_after and sha_after != sha_before:
+            stash_sha = sha_after
             stashed = True
             log("[更新] 检测到本地未提交改动,已自动 stash(更新完成后自动恢复)")
         rc, out = _run_git(dsh_dir, ["pull", "--ff-only"], 240)
         if rc == 0:
-            _stash_pop_safe(dsh_dir, log)
+            # pop 冲突不得报完全成功(2026-12-09 Windows 事件汇报同步): 冲突文件已被
+            # 还原为上游版本、改动完整在 stash 里, 调用方须中止后续(重建/启动)
+            conflicts = _stash_pop_safe(dsh_dir, stash_sha, log)
+            if conflicts:
+                _hrc, hnew = _run_git(dsh_dir, ["rev-parse", "HEAD"], 15)
+                return False, ("源码已更新到 %s,但本地改动与上游改动冲突,无法自动恢复(冲突文件: %s)。"
+                               "改动完整保留在 stash %s,冲突文件已还原为上游版本(工作区可构建)。"
+                               "请处理冲突后再重建(详情见日志)。"
+                               % (((hnew or "").strip()[:7]) or "?", ", ".join(conflicts), stash_sha[:12]))
             return True, out[-500:]
     # 直连拉取失败: 镜像 fetch 当前分支 + 本地快进合并
     brc, branch = _run_git(dsh_dir, ["rev-parse", "--abbrev-ref", "HEAD"], 15)
@@ -949,19 +1027,28 @@ def dsh_pull(dsh_dir, log=None):
                         # 直接 merge 必被挡, 还误报"可能有本地提交/历史分叉"。与直连同闸:
                         # stash → merge → pop(stashed=True 说明工作区已干净, 不会再被挡,
                         # 合并结果按原路处理; stash 本身失败则落到下方如实归因)。
+                        # 是否真产生条目按 refs/stash 位移判定(与直连闸同形, 不解析文案)。
+                        sha_before = _stash_head(dsh_dir)
                         rc2, out2 = _run_git(dsh_dir, ["stash", "push", "-u", "-m", "LlamaDSH auto-stash before update"], 60)
                         if rc2 == 0:
-                            if "no local changes to save" not in out2.lower():
+                            sha_after = _stash_head(dsh_dir)
+                            if sha_after and sha_after != sha_before:
+                                stash_sha = sha_after
                                 stashed = True
                                 log("[更新] 检测到本地未提交改动,已自动 stash(更新完成后自动恢复)")
                             mmrc, mmerge = _run_git(dsh_dir, ["merge", "--ff-only", head], 120)
                     if mmrc == 0:
                         if stashed:
-                            _stash_pop_safe(dsh_dir, log)
+                            conflicts = _stash_pop_safe(dsh_dir, stash_sha, log)
+                            if conflicts:
+                                return False, ("源码已经镜像更新到 %s,但本地改动与上游改动冲突,无法自动恢复(冲突文件: %s)。"
+                                               "改动完整保留在 stash %s,冲突文件已还原为上游版本(工作区可构建)。"
+                                               "请处理冲突后再重建(详情见日志)。"
+                                               % (head[:8], ", ".join(conflicts), stash_sha[:12]))
                         log("[更新] 已通过镜像完成更新: %s" % candidate)
                         return True, "镜像更新成功(%s): %s" % (candidate, head[:8])
                     if stashed:
-                        _stash_pop_safe(dsh_dir, log)  # 合并仍失败: 先还原工作区
+                        _stash_pop_safe(dsh_dir, stash_sha, log)  # 合并仍失败: 先还原工作区
                     why = ("本地未提交改动挡住快进合并(自动 stash 也失败, 改动仍在工作区)"
                            if _local_changes_blocked(mmerge) else
                            "可能有本地提交/历史分叉")
@@ -969,8 +1056,8 @@ def dsh_pull(dsh_dir, log=None):
                 break
             last_mirror_err = mout
         if stashed:
-            _stash_pop_safe(dsh_dir, log)  # 镜像全失败: 先还原工作区再报错
+            _stash_pop_safe(dsh_dir, stash_sha, log)  # 镜像全失败: 先还原工作区再报错
         return False, "直连与镜像拉取均失败:\n" + (out + "\n" + last_mirror_err)[-800:]
     if stashed:
-        _stash_pop_safe(dsh_dir, log)
+        _stash_pop_safe(dsh_dir, stash_sha, log)
     return False, out[-500:]

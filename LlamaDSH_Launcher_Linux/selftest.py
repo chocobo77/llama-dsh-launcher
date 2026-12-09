@@ -4405,7 +4405,9 @@ finally:
 check("重建成功路径: 脚本必须真写入并以 bash 启动(修前 NameError: _rebuild_script)",
       _ok26b is True and _msg26b is None and _dr26b.status == "rebuilding"
       and os.path.isfile(_scr26b) and "/usr/bin/pnpm clean" in io.open(_scr26b, encoding="utf-8").read()
-      and _spawned26b and _spawned26b[0][0] == ["bash", _scr26b],
+      # 重建前置闸(2026-12-09)在 rebuild 里多一次 git status, 测试替身会把它一并记下
+      # (替身返回 None → 闸走 fail-open)——断言改为"bash 在 spawn 之列", 意图不变
+      and _spawned26b and any(sp and sp[0] == ["bash", _scr26b] for sp in _spawned26b),
       str((_ok26b, _msg26b, _dr26b.status, _spawned26b)))
 _old_core26 = _load_old26("core.py", "old_core_r17")
 _old_core_src26 = io.open(os.path.join(_old_dir26, "core.py"), encoding="utf-8").read()
@@ -7210,6 +7212,117 @@ finally:
         os.environ.pop("LANG", None)
     else:
         os.environ["LANG"] = _lang51_old
+# ============================================================
+# §52 pop 冲突处置(2026-12-09 Windows 侧事件汇报同步到 Linux 侧, e33774f 同形):
+# pop 冲突后还原冲突文件为上游版本 + 不报成功 + sha 保护(栈顶非本次条目不 pop)
+# + 重建前置闸。行为级: file:// 本地远端 + 真 git, 不碰网络。测内反向对照: sha
+# 检查眼瞎 → 52.2 场景会弹掉并删除用户无关条目(证明 sha 保护真在咬)。
+# 外部对照(跑完恢复): 盲 sha 检查 → 恰 §52.2 红; 关冲突处置 → 恰 §52.1 红。
+# ============================================================
+_fx52 = os.path.join(_tmp, "popconf52")
+_seed52 = os.path.join(_fx52, "seed")
+_remote52 = os.path.join(_fx52, "remote.git")
+_local52 = os.path.join(_fx52, "local")
+
+
+def _g52(cwd, *args):
+    return subprocess.run(["git", "-C", cwd] + list(args), capture_output=True, text=True,
+                          timeout=60, env=dict(os.environ, LC_ALL="C"))
+
+
+def _w52(path, text):
+    f = io.open(path, "w")
+    f.write(text)
+    f.close()
+
+
+def _mk52():
+    """夹具: seed 两提交 → bare 远端 → clone; 远端改第 2 行, 本地未提交也改第 2 行(同行 → pop 必冲突)。返回 (A, B) 两提交。"""
+    shutil.rmtree(_fx52, ignore_errors=True)
+    os.makedirs(_seed52, exist_ok=True)
+    _w52(os.path.join(_seed52, "file.txt"), "l1\nl2\nl3\n")
+    _g52(_seed52, "init", "-q", "-b", "master")
+    _g52(_seed52, "config", "user.email", "t52@example.com")
+    _g52(_seed52, "config", "user.name", "t52")
+    _g52(_seed52, "add", "-A")
+    _g52(_seed52, "commit", "-q", "-m", "c1")
+    _g52(_seed52, "commit", "-q", "--allow-empty", "-m", "c2")
+    _g52(_fx52, "init", "-q", "--bare", "-b", "master", _remote52)
+    _g52(_seed52, "remote", "add", "origin", _remote52)
+    _g52(_seed52, "push", "-q", "origin", "master")
+    _g52(_fx52, "clone", "-q", _remote52, _local52)
+    _a52 = _g52(_local52, "rev-parse", "HEAD").stdout.strip()
+    _w52(os.path.join(_seed52, "file.txt"), "l1\nL2-remote\nl3\n")
+    _g52(_seed52, "commit", "-aq", "-m", "B")
+    _g52(_seed52, "push", "-q", "origin", "master")
+    _b52 = _g52(_seed52, "rev-parse", "master").stdout.strip()
+    return _a52, _b52
+
+
+_a52, _b52 = _mk52()
+_w52(os.path.join(_local52, "file.txt"), "l1\nL2-local\nl3\n")
+_logs52 = []
+_ok52, _msg52 = updates.dsh_pull(_local52, log=lambda t: _logs52.append(t))
+_ft52 = io.open(os.path.join(_local52, "file.txt")).read()
+_st52 = _g52(_local52, "stash", "list").stdout.strip()
+_head52 = _g52(_local52, "rev-parse", "HEAD").stdout.strip()
+check("§52.1 pop 同行冲突: 返回失败 + 冲突文件还原为上游版本 + 无冲突标记 + stash 条目保留",
+      _ok52 is False and _head52 == _b52
+      and _ft52 == "l1\nL2-remote\nl3\n" and "<<<<<<<" not in _ft52
+      and _st52.startswith("stash@{0}") and "file.txt" in _msg52
+      and any("无法自动恢复" in t for t in _logs52),
+      "ok=%r ft=%r stash=%r" % (_ok52, _ft52[:30], _st52[:40]))
+
+# §52.2 sha 保护: 栈顶是用户自己的条目 → 跳过 pop(两条 stash 都完好, 工作区不动)
+_a52b, _b52b = _mk52()
+_w52(os.path.join(_local52, "file.txt"), "l1\nL2-local\nl3\n")
+_g52(_local52, "stash", "push", "-q", "-u", "-m", "ours")
+_sha_ours52 = updates._stash_head(_local52)
+_w52(os.path.join(_local52, "other.txt"), "user-stash\n")
+_g52(_local52, "stash", "push", "-q", "-u", "-m", "users-own")
+_sha_user52 = updates._stash_head(_local52)
+_logs52b = []
+_ret52 = updates._stash_pop_safe(_local52, _sha_ours52, log=lambda t: _logs52b.append(t))
+_list52 = _g52(_local52, "stash", "list").stdout.strip().count("stash@{")
+_wt52 = _g52(_local52, "status", "--porcelain", "-uno").stdout.strip()
+check("§52.2 sha 保护: 栈顶是用户条目 → 跳过 pop, 两条 stash 完好, 工作区不动",
+      _ret52 == [] and _sha_user52 != _sha_ours52 and _list52 == 2
+      and _wt52 == "" and any("栈顶不是本次" in t for t in _logs52b),
+      "ret=%r list=%d wt=%r" % (_ret52, _list52, _wt52[:40]))
+
+# §52.3 重建前置闸: 造 UU 现场(52.1 同款配方: stash → ff → pop 冲突), 闸必须拒绝并点名
+_g52(_local52, "stash", "clear")
+_w52(os.path.join(_local52, "file.txt"), "l1\nL2-local\nl3\n")
+_g52(_local52, "fetch", "-q", "origin")
+_g52(_local52, "stash", "push", "-q", "-u", "-m", "tmp52")
+_g52(_local52, "merge", "--ff-only", "-q", "origin/master")
+_g52(_local52, "stash", "pop")  # 冲突 → file.txt 进 UU(pop 非零是预期, 不检)
+_guard52 = updates.dsh_rebuild_guard(_local52)
+check("§52.3a 重建前置闸: UU 现场拒绝重建并点名冲突文件",
+      "无法重建" in _guard52 and "file.txt" in _guard52, _guard52[:80])
+_g52(_local52, "checkout", "-q", "HEAD", "--", "file.txt")
+_g52(_local52, "stash", "clear")
+check("§52.3b 冲突解除(还原上游版本)后闸放行",
+      updates.dsh_rebuild_guard(_local52) == "", "")
+
+# §52.4 反向对照: sha 检查眼瞎(恒把栈顶当本次条目) → 52.2 场景弹掉的是用户的无关条目
+_a52c, _b52c = _mk52()
+_w52(os.path.join(_local52, "file.txt"), "l1\nL2-local\nl3\n")
+_g52(_local52, "stash", "push", "-q", "-u", "-m", "ours")
+_sha_ours52c = updates._stash_head(_local52)
+_w52(os.path.join(_local52, "other.txt"), "user-stash\n")
+_g52(_local52, "stash", "push", "-q", "-u", "-m", "users-own")
+_real_head52 = updates._stash_head
+updates._stash_head = lambda d: _sha_ours52c  # 眼瞎: 比较恒相等 → 直接 pop 栈顶
+try:
+    updates._stash_pop_safe(_local52, _sha_ours52c, log=lambda t: None)
+finally:
+    updates._stash_head = _real_head52
+_list52d = _g52(_local52, "stash", "list").stdout.strip().count("stash@{")
+_wt52d = _g52(_local52, "status", "--porcelain").stdout.strip()
+check("§52.4 反向对照: sha 检查眼瞎 → 用户无关条目被弹掉并删除(证明 §52.2 真在咬 sha 保护)",
+      _list52d == 1 and "other.txt" in _wt52d,
+      "list=%d wt=%r" % (_list52d, _wt52d[:60]))
 shutil.rmtree(_SELFTEST_HOME, ignore_errors=True)
 shutil.rmtree(_tmp, ignore_errors=True)
 

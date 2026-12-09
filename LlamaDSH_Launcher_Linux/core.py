@@ -23,6 +23,7 @@ import monitor
 import procman
 import state
 import takeover
+import updates
 
 
 def fake_proc(pid):
@@ -1220,6 +1221,18 @@ class DshRunner:
         dsh_dir = (profile.get("DshDir") or "").strip().strip('"')
         if not dsh_dir or not os.path.isdir(os.path.join(dsh_dir, "apps", "cli")):
             return False, "无效的 DSH 目录(缺少 apps/cli): %s" % dsh_dir
+        # 重建前置闸(2026-12-09 Windows 侧事件汇报同步, e33774f 同形): 工作区有未解决
+        # 合并冲突时 pnpm 必踩冲突标记(package.json JSON 解析失败 → 重建失败)。
+        # 更新链的 pop 冲突已在 updates.dsh_pull 层拦截, 本闸覆盖手动重建/Agent API/
+        # 外部 git 操作留下的现场——两个重建路由都汇到这里, 单点即可。
+        # 闸自身异常(git 环境坏、或自测替身把 subprocess 打桩)时不拦截重建(fail-open):
+        # 最坏回到旧行为——pnpm 踩标记响亮报错, 好过让闸变成 rebuild 里的新崩溃点。
+        try:
+            guard = updates.dsh_rebuild_guard(dsh_dir)
+        except Exception:
+            guard = ""
+        if guard:
+            return False, guard
         head = self.git_head(dsh_dir)
         if not head:
             return False, "无法读取 git HEAD(不是有效的 git 仓库)"
