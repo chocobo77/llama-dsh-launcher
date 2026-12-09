@@ -490,6 +490,12 @@ fn drag_fingerprint(paths: &[String]) -> String {
 /// 最近一次原生 Drop 的指纹+时刻(DOM 兜底通道 2 秒内同指纹去重)。
 static NATIVE_DROP: std::sync::Mutex<Option<(String, Instant)>> = std::sync::Mutex::new(None);
 
+/// 最近一次 DOM 兜底通道投递的指纹+时刻。原生 Drop 与 DOM drop 由同一 OS 手势
+/// 几乎同时触发(毫秒级)、先后不定; 窗口取 600ms——足够盖住同手势两路,
+/// 又短到不会把「秒级内对同一文件的重试拖拽」误判成重复——单向去重(DOM 查原生)挡不住「DOM 先投、原生后到」
+/// 的双附件竞态; 双向都记录、都查让才闭合。
+static DOM_DROP: std::sync::Mutex<Option<(String, Instant)>> = std::sync::Mutex::new(None);
+
 /// 原生拖拽中继(Tauri 官方 DragDropEvent 路径, Linux): wry webkitgtk 接 GTK DnD
 /// 信号 → Drop 携带真实路径 → 壳进程读文件字节 → emit dsh-file-drop 事件 →
 /// 页面重建 File 重放合成 drop(应用只认 Files/file item)。DOM 侧 uri-list
@@ -500,8 +506,16 @@ fn handle_native_drop(app: &AppHandle, label: &str, event: &tauri::DragDropEvent
     }
     if let tauri::DragDropEvent::Drop { paths, .. } = event {
         let strs: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        *NATIVE_DROP.lock().unwrap_or_else(|e| e.into_inner()) = Some((drag_fingerprint(&strs), Instant::now()));
+        let fp = drag_fingerprint(&strs);
+        *NATIVE_DROP.lock().unwrap_or_else(|e| e.into_inner()) = Some((fp.clone(), Instant::now()));
         relay_log(app, format!("拖拽中继: 原生 Drop {} 个路径", strs.len()));
+        // 双向去重: DOM 兜底通道可能已先投递同批路径(同一手势, 先后不定)
+        if let Some((last, at)) = DOM_DROP.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if *last == fp && at.elapsed() < Duration::from_millis(600) {
+                relay_log(app, "拖拽中继: DOM 通道已先投递, 原生让行(去重)".to_string());
+                return;
+            }
+        }
         #[cfg(target_os = "linux")]
         {
             use tauri::Emitter;
@@ -625,12 +639,12 @@ fn read_file_paths(app: AppHandle, paths: Vec<String>) -> Result<Vec<FilePathPay
                 notices.push("已拒绝: 非 file:// 路径".to_string());
             }
         }
-        // 与原生 DragDropEvent 中继去重: 同批路径 2 秒内已由原生通道投递过 →
+        // 与原生 DragDropEvent 中继双向去重: 同批路径 600ms 内已由原生通道投递过 →
         // DOM 兜底通道返回空, 页面不会合成第二份 drop。
+        let fp = drag_fingerprint(&ok_paths);
         if !ok_paths.is_empty() {
-            let fp = drag_fingerprint(&ok_paths);
             if let Some((last, at)) = NATIVE_DROP.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                if *last == fp && at.elapsed() < Duration::from_secs(2) {
+                if *last == fp && at.elapsed() < Duration::from_millis(600) {
                     relay_log(&app, "拖拽中继: DOM 通道与原生投递重复, 去重返回空".to_string());
                     return Ok(Vec::new());
                 }
@@ -642,6 +656,10 @@ fn read_file_paths(app: AppHandle, paths: Vec<String>) -> Result<Vec<FilePathPay
             if let Some(w) = app.get_webview_window(MAIN_LABEL) {
                 let _ = w.emit("dsh-drop-notice", &notices);
             }
+        }
+        if !payloads.is_empty() && !ok_paths.is_empty() {
+            // 记录本次 DOM 投递: 原生通道随后到达时据此让行(双附件竞态闭合)
+            *DOM_DROP.lock().unwrap_or_else(|e| e.into_inner()) = Some((fp, Instant::now()));
         }
         Ok(payloads)
     }

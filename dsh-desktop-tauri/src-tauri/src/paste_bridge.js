@@ -65,8 +65,18 @@
   };
   const parseFileUris = (text) => String(text || '').split(/\r?\n/)
     .map((l) => l.trim()).filter((l) => l.startsWith('file://'));
-  const filesFromPayload = (list) => (list || []).map((f) =>
-    new File([b64ToBytes(f.b64)], f.name, { type: f.mime || 'application/octet-stream' }));
+  // 逐条容错: 一条坏 base64 不该带走整批文件(atob 会 throw)
+  const filesFromPayload = (list) => {
+    const out = [];
+    for (const f of list || []) {
+      try {
+        out.push(new File([b64ToBytes(f.b64)], f.name, { type: f.mime || 'application/octet-stream' }));
+      } catch (e) {
+        blog('payload: bad entry skipped (' + String(e).slice(0, 40) + ')');
+      }
+    }
+    return out;
+  };
 
   // paste 载荷分类: '' = 完全空(图像剪贴板签名); 'uri-list' = 文件管理器复制;
   // 其它字符串 = 放行原因(应用/引擎自己能处理)
@@ -155,12 +165,15 @@
     return overlayEl;
   };
   const showDropHint = (text) => {
+    // 无 composer 的页面(登录墙/加载页)拖放本就不会发生任何事, 不误导
+    if (document.querySelector(COMPOSER) === null) return;
     const o = ensureOverlay();
     o.style.display = 'block';
     o.firstElementChild.style.display = '';
     o.lastElementChild.textContent = text;
   };
   const showNotice = (text) => {
+    if (document.querySelector(COMPOSER) === null) return;
     const o = ensureOverlay();
     o.style.display = 'block';
     o.firstElementChild.style.display = 'none'; // 告知不带边框, 只要 pill
@@ -252,7 +265,7 @@
     try {
       const api = window.__TAURI__ && window.__TAURI__.event;
       if (api && typeof api.listen === 'function') {
-        api.listen('dsh-file-drop', (e) => {
+        const pDrop = api.listen('dsh-file-drop', (e) => {
           const files = filesFromPayload(e && e.payload);
           if (files.length === 0) { blog('native: empty payload'); return; }
           const dt = new DataTransfer();
@@ -262,11 +275,18 @@
           blog('native: relayed ' + files.length + ' files');
         });
         // 跳过原因(目录/超限/读失败/非 file://)→ 用户可见 toast, 不再只落日志
-        api.listen('dsh-drop-notice', (e) => {
+        const pNotice = api.listen('dsh-drop-notice', (e) => {
           const list = e && e.payload;
           if (!list || !list.length) return;
           showNotice(Array.isArray(list) ? list.slice(0, 3).join('\n') : String(list));
         });
+        // listen 返回 unlisten promise: 挂上 catch, IPC 断裂时不留未处理拒绝
+        if (pDrop && typeof pDrop.catch === 'function') {
+          pDrop.catch((e) => blog('native: file-drop listen failed ' + String(e).slice(0, 60)));
+        }
+        if (pNotice && typeof pNotice.catch === 'function') {
+          pNotice.catch((e) => blog('native: notice listen failed ' + String(e).slice(0, 60)));
+        }
         blog('native: dsh-file-drop listener attached');
         return;
       }
