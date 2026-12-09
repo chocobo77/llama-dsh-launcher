@@ -826,9 +826,12 @@ def _mirror_urls(origin):
             seen.add(url.lower())
             out.append(url)
 
+    # env 未配置时下面三个固定前缀仍必须可达(2026-12-09 真机事故): 旧代码
+    # `if not custom: return []` 让未配 LLAMADSH_GIT_MIRROR 的机器兜底链恒空——
+    # GitHub 直连超时(低速守卫 20s 判掉)后报"fetch 失败(直连与镜像均不可达)
+    # … 镜像: (无镜像候选)", 检查更新完全不可用。Windows MirrorUrls 同样不看
+    # env 恒附固定前缀, 本修对齐两侧语义: 自定义在前、固定兜底随后、seen 去重。
     custom = os.environ.get("LLAMADSH_GIT_MIRROR") or ""
-    if not custom:
-        return []
     for item in custom.split(";"):
         item = item.strip()
         if not item:

@@ -6988,7 +6988,93 @@ _b49 = open(_png49, "rb").read() if os.path.isfile(_png49) else b""
 check("§49.3 同源: webui logo 字节 == assets/icon48.png(托盘源图, 非另画图)",
       _b49 == _a49 and len(_a49) > 0, "len=%d/%d" % (len(_a49), len(_b49)))
 
-shutil.rmtree(_SELFTEST_HOME, ignore_errors=True)
+# ============================================================
+# §50 GitHub 镜像候选推导与 fetch 兜底(2026-12-09 真机事故: _mirror_urls 在
+# LLAMADSH_GIT_MIRROR 未配置时 `return []`, 下面三个固定前缀永不可达 → 直连
+# GitHub 超时(低速守卫判掉)的机器上检查更新恒报"fetch 失败(直连与镜像均不可达)
+# … 镜像: (无镜像候选)")。行为级: 候选推导 + _dsh_fetch 兜底链(桩
+# _git_fetch_budget, 不碰真网络); 测内反向对照: 注入旧早退变异体 → 兜底链
+# 退化成"(无镜像候选)", 复现现场症状, 证明 §50.5/50.6 断言真在咬候选行走。
+# ============================================================
+_GH50 = "https://github.com/deepseek-ai/deepseek-harness"
+_U50 = _GH50 + ".git"
+_fx50 = os.path.join(_tmp, "mirror50")
+os.makedirs(_fx50, exist_ok=True)
+subprocess.run(["git", "init", "-q", _fx50], capture_output=True, timeout=30)
+subprocess.run(["git", "-C", _fx50, "remote", "add", "origin", _U50],
+               capture_output=True, timeout=30)
+_real_mirror50 = updates._mirror_urls
+_real_budget50 = updates._git_fetch_budget
+_env50_old = os.environ.pop("LLAMADSH_GIT_MIRROR", None)
+try:
+    _m50 = updates._mirror_urls(_U50)
+    check("§50.1 env 未配置: github origin 推导三个固定镜像候选(gh-proxy/ghfast/ghproxy, 去 .git)",
+          _m50 == ["https://gh-proxy.com/" + _GH50, "https://ghfast.top/" + _GH50,
+                   "https://ghproxy.net/" + _GH50], str(_m50))
+    _m50b = updates._mirror_urls("git@github.com:deepseek-ai/deepseek-harness.git")
+    check("§50.2 ssh 形态(git@github.com:)归一 https 后同样推导三候选",
+          _m50b == _m50, str(_m50b))
+    check("§50.3 非 github origin(gitee/空串)不推导任何候选",
+          updates._mirror_urls("https://gitee.com/x/y.git") == []
+          and updates._mirror_urls("") == [], "")
+    os.environ["LLAMADSH_GIT_MIRROR"] = "https://m.example.com/{URL};https://gh-proxy.com/;"
+    _m50c = updates._mirror_urls(_U50)
+    check("§50.4 env 自定义在前({url} 占位大小写不敏感)+ 固定兜底随后 + 同前缀去重",
+          _m50c == ["https://m.example.com/" + _GH50, "https://gh-proxy.com/" + _GH50,
+                    "https://ghfast.top/" + _GH50, "https://ghproxy.net/" + _GH50], str(_m50c))
+    os.environ.pop("LLAMADSH_GIT_MIRROR", None)
+
+    # 兜底链行为级: 桩 _git_fetch_budget(直连/镜像分别应答), 不碰真网络
+    _calls50 = []
+
+    def _budget50(args, cwd, timeout):
+        _calls50.append(list(args))
+        if "origin" in args:                      # 直连 fetch origin
+            return 1, "fatal: Operation too slow. Less than 1000 bytes/sec ...", False
+        return 0, "", False                       # 首个镜像候选成功
+
+    updates._git_fetch_budget = _budget50
+    _rc50, _err50 = updates._dsh_fetch(_fx50)
+    _mir50 = [c for c in _calls50 if "+refs/heads/*:refs/mirrors/*" in c]
+    check("§50.5 直连失败 → 首个固定镜像候选成功(refspec refs/mirrors/*), 返回 refs/mirrors/%s",
+          _rc50 == "refs/mirrors/%s" and _err50 == ""
+          and len(_mir50) == 1 and _mir50[0][-2] == "https://gh-proxy.com/" + _GH50,
+          "rc=%r 镜像调用=%d" % (_rc50, len(_mir50)))
+
+    def _budget50fail(args, cwd, timeout):
+        _calls50.append(list(args))
+        if "origin" in args:
+            return 1, "fatal: Operation too slow ...", False
+        return 1, "mirror connect refused", False
+
+    updates._git_fetch_budget = _budget50fail
+    _calls50.clear()
+    _rc50b, _err50b = updates._dsh_fetch(_fx50)
+    check("§50.6 镜像全败: 错误文案逐个列出试过的候选(不再静默'无候选')",
+          _rc50b == "" and "(无镜像候选)" not in _err50b
+          and all(("https://%s/" % p + _GH50) in _err50b
+                  for p in ("gh-proxy.com", "ghfast.top", "ghproxy.net")),
+          _err50b[-200:])
+
+    # 反向对照: 注入旧早退变异体(修复前形态) → 兜底链必须退化成"(无镜像候选)"
+    def _buggy50(origin):
+        u = (origin or "").strip()
+        if not u.startswith("https://github.com/"):
+            return []
+        if not (os.environ.get("LLAMADSH_GIT_MIRROR") or ""):
+            return []
+        return ["https://gh-proxy.com/" + u]
+
+    updates._mirror_urls = _buggy50
+    _calls50.clear()
+    _rc50c, _err50c = updates._dsh_fetch(_fx50)
+    check("§50.7 反向对照: 旧早退变异体使兜底链退化成'(无镜像候选)'(复现现场症状)",
+          _rc50c == "" and "(无镜像候选)" in _err50c, _err50c[-160:])
+finally:
+    updates._mirror_urls = _real_mirror50
+    updates._git_fetch_budget = _real_budget50
+    if _env50_old is not None:
+        os.environ["LLAMADSH_GIT_MIRROR"] = _env50_oldshutil.rmtree(_SELFTEST_HOME, ignore_errors=True)
 shutil.rmtree(_tmp, ignore_errors=True)
 
 print()
